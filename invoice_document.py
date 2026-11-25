@@ -17,7 +17,7 @@ except ImportError:
 
 
 def money(value):
-    raw = f"{int(value or 0) / 100:,.2f}"
+    raw = f"{round(int(value or 0) / 100):,.0f}"
     return "$ " + raw.replace(",", "X").replace(".", ",").replace("X", ".")
 
 

@@ -16,15 +16,15 @@ class SharedReceiptLayoutTests(unittest.TestCase):
         text = '\n'.join(lines)
         self.assertIn('PRODUCTO', text)
         self.assertIn('VALOR', text)
-        self.assertIn('2 und \u00d7 $ 4,000.00/und', text)
-        self.assertIn('$ 8,000.00', text)
+        self.assertIn('2 und \u00d7 $ 4,000/und', text)
+        self.assertIn('$ 8,000', text)
         self.assertTrue(all(len(line) <= 42 for line in lines))
 
     def test_weighted_product_matches_approved_dispatch_format(self):
         lines=product_receipt_lines([{'name':'Aguacate','qty':222,'unit':'g','price':800000,'price_basis':500}],43)
         text='\n'.join(lines)
         self.assertIn('PRODUCTO',text);self.assertIn('VALOR',text);self.assertIn('Aguacate',text)
-        self.assertIn('222 g \u00d7 $ 8,000.00/libra (500 g)',text);self.assertIn('$ 3,552.00',text)
+        self.assertIn('222 g \u00d7 $ 8,000/libra (500 g)',text);self.assertIn('$ 3,552',text)
         self.assertTrue(all(len(line)<=43 for line in lines))
 
     def test_same_formatter_supports_58mm(self):
@@ -51,7 +51,7 @@ class SharedReceiptLayoutTests(unittest.TestCase):
         ],38)
         self.assertEqual(len(lines[0]),38)
         self.assertTrue(lines[0].endswith('VALOR'))
-        self.assertTrue(any(line.endswith('$ 1,776.00') for line in lines))
+        self.assertTrue(any(line.endswith('$ 1,776') for line in lines))
         self.assertFalse(any('(500 g)$' in line for line in lines))
         self.assertTrue(all(len(line)<=38 for line in lines))
 

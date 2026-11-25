@@ -15,6 +15,7 @@ export default function PointOfSale({
   state,
   cart,
   quoteId,
+  quoteMode = false,
   customerId,
   setCustomerId,
   onAction,
@@ -58,12 +59,22 @@ export default function PointOfSale({
         event.preventDefault();
         const index = cartHighlight >= 0 ? cartHighlight : cart.length - 1;
         if (cart[index]?.reservation_id) return;
+        if (editableOther(cart[index])) return onAction("edit_unregistered_product", index);
         onProduct(cart[index].id, index, undefined, { product: cart[index] });
       }
     }
     document.addEventListener("keydown", shortcuts);
     return () => document.removeEventListener("keydown", shortcuts);
   }, [cart, cartHighlight, onProduct]);
+  function editableOther(line) {
+    if (!line?.unregistered) return false;
+    const option=(state.unregistered_options||[]).find(item=>Number(item.id)===Number(line.option_id));
+    return String(line.unregisteredType||option?.name||"").trim().toUpperCase()==="OTROS";
+  }
+  function editCartLine(line,index) {
+    if (editableOther(line)) return onAction("edit_unregistered_product",index);
+    if (!line.unregistered&&!line.reservation_id) add(line.id,index,false,line);
+  }
   useEffect(() => {
     cartRefs.current[cartHighlight]?.scrollIntoView({ block: "nearest" });
   }, [cartHighlight]);
@@ -141,7 +152,7 @@ export default function PointOfSale({
     }
   }
   function chooseProduct(product) {
-    if (product.price) add(product.id, undefined, false, product);
+    if (business === 2 || product.price) add(product.id, undefined, false, product);
     else onAction(state.user.role === "admin" ? "edit_product" : "price_required", product.id);
   }
   function changeMarketView(view) {
@@ -153,10 +164,11 @@ export default function PointOfSale({
   if (business === 2 && !vegetables) {
     return (
       <>
-        <Head title="Punto de venta · Ferretería" subtitle="Busca referencias y agrega productos en una lista de venta.">
-          <Button primary onClick={onNewSale}>Nueva venta <span className="key">F1</span></Button>
+        <Head title={quoteMode ? (quoteId ? `Editar cotización COT-${String(quoteId).padStart(6,"0")}` : "Nueva cotización") : "Punto de venta · Ferretería"} subtitle={quoteMode ? "Agrega, elimina o cambia cantidades sin validar existencias. El precio solo se define en artículos sin precio." : "Busca referencias y agrega productos en una lista de venta."}>
+          {!quoteMode && <Button primary onClick={onNewSale}>Nueva venta <span className="key">F1</span></Button>}
           {!state.cash && <Button primary onClick={() => onAction("open_cash")}>Abrir caja</Button>}
-          <Button onClick={() => onAction("save_quote")}>Guardar cotización</Button>
+          <Button primary={quoteMode} onClick={() => onAction("save_quote")}>{quoteMode&&quoteId ? "Guardar cambios" : "Guardar cotización"}</Button>
+          <Button onClick={() => onAction("deposit_create")}>Registrar depósito</Button>
           <Button onClick={() => onAction("unregistered_product")}>Producto no registrado</Button>
         </Head>
         {!!parkedSales.length && <div className="parked-sales"><b>Ventas en espera</b>{parkedSales.map((sale, i) => <button key={sale.id} onClick={() => onResumeSale(sale.id)}>Venta {i + 1}<small>{sale.cart.length} producto(s) · {cop(cartTotal(sale.cart))}</small></button>)}</div>}
@@ -181,42 +193,27 @@ export default function PointOfSale({
                     <td className="description-cell">{product.description || product.category || "—"}</td>
                     <td>{stockLabel(product.available, product.unit)}</td>
                     <td className="number"><b>{product.price ? cop(product.price) : "Sin precio"}</b><small>/{base(product.unit, product.price_basis)}</small></td>
-                    <td><button type="button" className="table-add" aria-label={`Agregar ${product.name}`}>{product.price ? "Agregar" : "Precio"}</button></td>
+                    <td><button type="button" className="table-add" aria-label={`Agregar ${product.name}`}>{product.price ? "Agregar" : "Definir precio"}</button></td>
                   </tr>)}
                   {!results.length && <tr><td colSpan="6" className="hardware-empty">No encontramos productos con esa búsqueda.</td></tr>}
                 </tbody>
               </table>
             </div>
-            <div className="hardware-section-heading current-sale-heading"><div><h2>{quoteId ? `Productos de la cotización #${quoteId}` : "Productos agregados"}</h2><small>La venta se actualiza al agregar, cambiar cantidades o retirar filas.</small></div><button type="button" className="inline-link" onClick={() => onAction("clear_cart")}>Vaciar lista</button></div>
-            <div className="hardware-table-scroll hardware-cart-scroll">
-              <table className="hardware-table hardware-cart-table">
-                <thead><tr><th>#</th><th>Referencia</th><th>Producto</th><th className="number">Cantidad</th><th>Unidad</th><th className="number">Valor unitario</th><th className="number">Subtotal</th><th></th></tr></thead>
-                <tbody>
-                  {cart.map((line, index) => <tr ref={(node) => { cartRefs.current[index] = node; }} key={`${line.id}-${index}`} className={index === cartHighlight ? "selected" : ""} onClick={() => setCartHighlight(index)}>
-                    <td>{index + 1}</td>
-                    <td>{line.sku || (line.unregistered ? "NO REGISTRADO" : "—")}</td>
-                    <td><b>{line.name}</b></td>
-                    <td className="number"><button type="button" className="quantity-cell" disabled={line.unregistered} onClick={() => !line.unregistered && add(line.id, index, false, line)}>{stockLabel(line.qty, line.unit)} ✎</button></td>
-                    <td>{base(line.unit, line.price_basis)}</td>
-                    <td className="number">{cop(line.price)}</td>
-                    <td className="number subtotal-cell">{cop(lineTotal(line))}</td>
-                    <td><button type="button" className="remove-row" aria-label={`Quitar ${line.name}`} onClick={() => onRemove(index)}>×</button></td>
-                  </tr>)}
-                  {!cart.length && <tr><td colSpan="8" className="hardware-empty">Busca un producto arriba y agrégalo; las filas de la venta aparecerán aquí.</td></tr>}
-                </tbody>
-              </table>
-            </div>
           </section>
-          <aside className="panel hardware-sale-total">
-            <div><small>Venta actual</small><h2>{quoteId ? `Cotización #${quoteId}` : "Resumen"}</h2></div>
+          <aside className="panel ticket hardware-sale-total">
+            <div className="ticket-header"><h2>{quoteId ? `Cotización #${quoteId}` : "Venta actual"}</h2><button type="button" className="inline-link" onClick={() => onAction("clear_cart")}>Vaciar</button></div>
             <div className="ticket-client">
               <label>Cliente para venta o fiado</label>
               <button type="button" className="customer-picker-button" onClick={() => { setCustomerSearch(""); setCustomerPicker(true); }}>{state.customers.find((customer) => customer.id === Number(customerId))?.name || "Consumidor final · buscar cliente"}</button>
             </div>
-            <div className="hardware-total-details"><div><span>Productos agregados</span><b>{cart.length}</b></div><div><span>Estado de caja</span><b>{state.cash ? "Abierta" : "Sin abrir"}</b></div></div>
-            <div className="hardware-grand-total"><span>Total de la venta</span><strong>{cop(cartTotal(cart))}</strong></div>
-            <button className="primary checkout" disabled={!cart.length} onClick={() => onAction("checkout")}><span>Cobrar venta</span><kbd className="key">Espacio</kbd></button>
-            <p className="print-note no-margin">El total cambia automáticamente con cada fila.</p>
+            <div className="cart-lines">
+              {cart.length ? cart.map((line, index) => <div ref={(node) => { cartRefs.current[index] = node; }} className={`cart-line ${index === cartHighlight ? "selected" : ""}`} key={`${line.id}-${index}`} onClick={() => setCartHighlight(index)}>
+                <div className="cart-line-head"><span>{line.name}</span><span>{cop(lineTotal(line))}</span></div>
+                <small>{line.sku || (line.unregistered ? "NO REGISTRADO" : "—")}</small>
+                <div className="cart-line-foot"><button type="button" disabled={line.unregistered&&!editableOther(line)} onClick={() => editCartLine(line,index)}>{stockLabel(line.qty, line.unit)} {line.unregistered&&!editableOther(line) ? "" : "✎"}</button><span>{cop(line.price)}/{base(line.unit, line.price_basis)}</span><button type="button" aria-label={`Quitar ${line.name}`} onClick={() => onRemove(index)}>×</button></div>
+              </div>) : <div className="empty"><div className="empty-icon">▤</div><strong>Lista para la venta</strong>Agrega productos desde los resultados.</div>}
+            </div>
+            <div className="ticket-summary"><div className="row"><span>Productos en la {quoteMode ? "cotización" : "venta"}</span><span>{cart.length}</span></div><div className="total"><span>Total</span><span>{cop(cartTotal(cart))}</span></div><button className="primary checkout" disabled={!cart.length} onClick={() => onAction(quoteMode ? "save_quote" : "checkout")}><span>{quoteMode ? (quoteId ? "Guardar cambios" : "Guardar cotización") : "Cobrar venta"}</span>{!quoteMode&&<kbd className="key">Espacio</kbd>}</button><p className="print-note no-margin" style={{marginTop:12}}>{quoteMode ? "No descuenta ni valida inventario" : "Recibo interno · se genera al confirmar el cobro"}</p></div>
           </aside>
         </div>
         {customerPicker && <div className="customer-picker-backdrop" role="dialog" aria-modal="true" aria-label="Seleccionar cliente para fiado"><div className="customer-picker-dialog"><div className="dialog-header"><h2>Seleccionar cliente</h2><button type="button" className="close" onClick={() => setCustomerPicker(false)}>×</button></div><label htmlFor="pos-customer-search">Buscar por nombre o cédula</label><input id="pos-customer-search" autoFocus value={customerSearch} onChange={(event) => setCustomerSearch(event.target.value)} placeholder="Nombre o número de documento" autoComplete="off" /><div className="customer-picker-results"><button type="button" className={!customerId ? "selected" : ""} onClick={() => { setCustomerId(""); setCustomerPicker(false); }}>Consumidor final</button>{customerResults.map((customer) => <button type="button" key={customer.id} className={Number(customerId) === customer.id ? "selected" : ""} onClick={() => { setCustomerId(String(customer.id)); setCustomerPicker(false); }}><b>{customer.name}</b><small>CC {customer.document || "Sin documento"} · saldo {cop(customer.balance)}</small></button>)}</div><Button onClick={() => onAction("new_customer")}>+ Crear cliente nuevo</Button></div></div>}
@@ -248,6 +245,7 @@ export default function PointOfSale({
           </Button>
         )}
         {business === 1 && !vegetables && <Button onClick={() => setReservationsOpen(true)}>Reservas de lácteos ({dairyReservations.length})</Button>}
+        <Button onClick={() => onAction("deposit_create")}>Registrar depósito</Button>
         <Button onClick={() => onAction("unregistered_product")}>Producto no registrado</Button>
       </Head>
       {business === 1 && !vegetables && <div className="dairy-reservation-summary" aria-label="Resumen de reservas de lácteos">Reservas · Leche: <b>{reservedMilk.toLocaleString("es-CO")} litros</b> · Quesos: <b>{reservedCheese.toLocaleString("es-CO")} unidades</b></div>}
@@ -430,8 +428,8 @@ export default function PointOfSale({
                     <span>{cop(lineTotal(l))}</span>
                   </div>
                   <div className="cart-line-foot">
-                    <button disabled={l.unregistered || l.reservation_id} onClick={() => !l.unregistered&&!l.reservation_id&&add(l.id, i, false, l)}>
-                      {stockLabel(l.qty, l.unit)} {l.reservation_id ? "· reserva" : "✎"}
+                    <button disabled={(l.unregistered&&!editableOther(l)) || l.reservation_id} onClick={() => editCartLine(l,i)}>
+                      {stockLabel(l.qty, l.unit)} {l.reservation_id ? "· reserva" : l.unregistered&&!editableOther(l) ? "" : "✎"}
                     </button>
                     <span>
                       {cop(l.price)}/{base(l.unit, l.price_basis)}

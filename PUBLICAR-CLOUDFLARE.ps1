@@ -50,7 +50,7 @@ $SchemaText = [IO.File]::ReadAllText((Join-Path $Project 'schema.sql'))
 $BackupTables = [regex]::Matches($SchemaText, '(?im)^\s*CREATE TABLE IF NOT EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)') |
   ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 if (-not $BackupTables.Count) { throw 'No se encontraron tablas reales para respaldar D1.' }
-$PendingMigrationTables = @('cash_nequi_reviews')
+$PendingMigrationTables = @('cash_nequi_reviews', 'payment_corrections', 'customer_deposits', 'deposit_returns', 'deposit_applications')
 $PreMigrationTables = @($BackupTables | Where-Object { $_ -notin $PendingMigrationTables })
 $BackupArguments = @('d1', 'export', 'comercio-local', '--remote', '--output', $D1Backup, '--config', 'cloudflare/wrangler.jsonc')
 foreach ($Table in $PreMigrationTables) { $BackupArguments += @('--table', $Table) }
@@ -114,11 +114,11 @@ try {
 }
 
 Write-Host '7/7 Verificando la aplicacion publicada...'
-& $Node (Join-Path $Project 'scripts\check-deployment.mjs') $PublicUrl '3.5.0'
+& $Node (Join-Path $Project 'scripts\check-deployment.mjs') $PublicUrl '3.6.0'
 if ($LASTEXITCODE -ne 0) {
   Write-Host 'Cloudflare sigue respondiendo con la version anterior. Se repetira el despliegue del Worker...' -ForegroundColor Yellow
   $PublicUrl = Publish-Worker
-  & $Node (Join-Path $Project 'scripts\check-deployment.mjs') $PublicUrl '3.5.0'
+  & $Node (Join-Path $Project 'scripts\check-deployment.mjs') $PublicUrl '3.6.0'
   if ($LASTEXITCODE -ne 0) { throw "La aplicacion publicada en $PublicUrl no paso la verificacion despues de dos despliegues." }
 }
 [IO.File]::WriteAllText((Join-Path $Project 'cloudflare\deployment-url.txt'), $PublicUrl, [Text.UTF8Encoding]::new($false))

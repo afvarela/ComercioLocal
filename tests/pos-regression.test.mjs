@@ -8,6 +8,16 @@ import { accountStatementHtml } from "../src/lib/printer.js";
 
 const product = { id: 7, name: "Arroz", unit: "und", available: 3 };
 
+test("el indicador de conexión vuelve a consultar D1 aunque no haya operaciones pendientes", () => {
+  const source = fs.readFileSync(new URL("../src/App.jsx", import.meta.url), "utf8");
+  const connectionHandler = source.slice(source.indexOf("const connected = async"), source.indexOf("const disconnected"));
+  assert.match(connectionHandler, /await refresh\(business, start, end/);
+  assert.doesNotMatch(connectionHandler, /if \(result\.synced\)[\s\S]*await refresh/);
+  const statusButton = source.slice(source.indexOf('title="Sincronizar operaciones pendientes"'), source.indexOf("</button>", source.indexOf('title="Sincronizar operaciones pendientes"')));
+  assert.match(statusButton, /await refresh\(business, start, end/);
+  assert.match(statusButton, /D1 conectado · sincronización al día/);
+});
+
 test("permite agregar y editar cantidades dentro de la existencia", () => {
   assert.equal(validateInventoryQuantity(product, [], 1).ok, true);
   assert.equal(validateInventoryQuantity(product, [{ id: 7, qty: 2 }], 3, 0).ok, true);
@@ -19,6 +29,63 @@ test("rechaza inventario cero, negativo y cantidades superiores", () => {
   assert.equal(validateInventoryQuantity(product, [], 4).reason, "insufficient");
   assert.equal(validateInventoryQuantity(product, [{ id: 7, qty: 2 }], 2).reason, "insufficient");
   assert.equal(validateInventoryQuantity(product, [{ id: 7, qty: 2 }], 4, 0).reason, "insufficient");
+});
+
+test("ferretería cotiza sin stock y permite definir el precio por línea", () => {
+  const app = fs.readFileSync(new URL("../src/App.jsx", import.meta.url), "utf8");
+  const checkout = fs.readFileSync(new URL("../src/components/Checkout.jsx", import.meta.url), "utf8");
+  const form = fs.readFileSync(new URL("../src/components/OperationForm.jsx", import.meta.url), "utf8");
+  const local = fs.readFileSync(new URL("../server.py", import.meta.url), "utf8");
+  const cloud = fs.readFileSync(new URL("../cloudflare/store.mjs", import.meta.url), "utf8");
+  assert.match(app, /const hardware = business === 2/);
+  assert.match(app, /allowPrice: editablePrice/);
+  assert.match(app, /business===2\?\{price:l\.price\/100\}/);
+  assert.match(checkout, /business===2\?\{price:line\.price\/100\}/);
+  assert.match(form, /La existencia se validará únicamente al confirmar la factura/);
+  assert.match(form, /Puede dejar el precio en \$0/);
+  assert.match(local, /line_price=money\(item\['price'\]\) if b==2/);
+  assert.match(cloud, /linePrice=b===2/);
+  assert.match(local, /if stock:/);
+  assert.match(cloud, /if\(stock\)/);
+});
+
+test("una cotización pendiente vuelve al POS y se actualiza con el mismo número", () => {
+  const app = fs.readFileSync(new URL("../src/App.jsx", import.meta.url), "utf8");
+  const pages = fs.readFileSync(new URL("../src/pages/AdminPages.jsx", import.meta.url), "utf8");
+  const form = fs.readFileSync(new URL("../src/components/OperationForm.jsx", import.meta.url), "utf8");
+  const local = fs.readFileSync(new URL("../server.py", import.meta.url), "utf8");
+  const cloud = fs.readFileSync(new URL("../cloudflare/store.mjs", import.meta.url), "utf8");
+  assert.match(pages, /onAction\("edit_quote", q\.id\)/);
+  assert.match(app, /case "edit_quote"/);
+  assert.match(app, /quote_id: id \|\| null/);
+  assert.match(app, /setQuoteDraft\(\{ id, mode: editing \? "edit" : "convert", valid_until: q\.valid_until, note: q\.note/);
+  assert.match(form, /Editar cotización COT-/);
+  assert.match(form, /config\.quote\?\.valid_until/);
+  assert.match(local, /UPDATE quotes SET customer_id=\?,valid_until=\?,lines=\?,total=\?,note=\?/);
+  assert.match(cloud, /UPDATE quotes SET customer_id=\?,valid_until=\?,lines=\?,total=\?,note=\?/);
+  assert.match(local, /No se puede editar una cotización convertida en venta/);
+  assert.match(cloud, /No se puede editar una cotización convertida en venta/);
+  assert.match(app, /const editablePrice = hardware && \(Boolean\(p\.manualPrice\) \|\| catalogPrice <= 0\)/);
+  assert.match(app, /manualPrice: Number\(p\.price \|\| 0\) <= 0/);
+  assert.match(form, /config\.allowPrice && <MoneyField/);
+});
+
+test("OTROS permite editar descripción cantidad y precio sin duplicar la fila", () => {
+  const app = fs.readFileSync(new URL("../src/App.jsx", import.meta.url), "utf8");
+  const pos = fs.readFileSync(new URL("../src/pages/PointOfSale.jsx", import.meta.url), "utf8");
+  const form = fs.readFileSync(new URL("../src/components/OperationForm.jsx", import.meta.url), "utf8");
+  const local = fs.readFileSync(new URL("../server.py", import.meta.url), "utf8");
+  const cloud = fs.readFileSync(new URL("../cloudflare/store.mjs", import.meta.url), "utf8");
+  assert.match(app, /case "edit_unregistered_product"/);
+  assert.match(app, /modal\.index==null\?\[\.\.\.c,line\]:c\.map/);
+  assert.match(app, /customDescription=String\(d\.description/);
+  assert.match(app, /unregisteredCartLine\(\{id:modal\.line\?\.id/);
+  assert.match(pos, /editableOther\(cart\[index\]\)/);
+  assert.match(pos, /onAction\("edit_unregistered_product",index\)/);
+  assert.match(form, /name="description" label="Descripción del producto"/);
+  assert.match(form, /defaultValue=\{Number\(line\.price\|\|0\)\/100\}/);
+  assert.match(local, /'name':description,'description':note/);
+  assert.match(cloud, /name:description,description:note/);
 });
 
 test("los formularios del POS no dependen del historial completo", () => {
@@ -116,11 +183,16 @@ test("Banco recibe cierres y las facturas permiten edición y pagos divididos", 
   assert.doesNotMatch(local, /sum\(allocations\.values\(\)\)!=profit/);
   assert.doesNotMatch(cloud, /allocations\.reduce\(\(n,x\)=>n\+x\.amount,0\)===profit/);
   assert.match(local, /sync_bank_closures/);
+  assert.match(local, /FROM collections a WHERE a\.business_id=c\.business_id AND a\.cash_id=c\.id/);
+  assert.doesNotMatch(local, /p\.sale_id IS NOT NULL AND p\.kind!='Abono'/);
+  assert.match(cloud, /FROM collections a WHERE a\.business_id=c\.business_id AND a\.cash_id=c\.id/);
   assert.match(cloud, /syncBankClosures/);
   assert.match(local, /action=='invoice_edit'/);
   assert.match(cloud, /action==='invoice_edit'/);
   assert.match(page, /\["bank","Banco"\]/);
-  assert.match(page, /Ventas trasladadas después del cierre/);
+  assert.match(page, /Ventas y abonos trasladados después del cierre/);
+  assert.match(page, /Gastos \/ salidas/);
+  assert.match(page, /Facturas registradas/);
   assert.match(page, /Puedes dividir el valor entre Efectivo, Nequi y Bancolombia/);
   assert.match(page, /type:"invoice_edit"/);
   assert.match(migration, /UNIQUE\(business_id,cash_id\)/);
@@ -195,10 +267,18 @@ test("el cobro bloquea todos los botones mientras procesa la venta", () => {
 
 test("productos no registrados usan opciones configurables y notas", () => {
   const form = fs.readFileSync(new URL("../src/components/OperationForm.jsx", import.meta.url), "utf8");
+  const pages = fs.readFileSync(new URL("../src/pages/AdminPages.jsx", import.meta.url), "utf8");
+  const store = fs.readFileSync(new URL("../cloudflare/store.mjs", import.meta.url), "utf8");
   const migration = fs.readFileSync(new URL("../cloudflare/migrations/0014_unregistered_options.sql", import.meta.url), "utf8");
+  const scopedMigration = fs.readFileSync(new URL("../cloudflare/migrations/0025_unregistered_options_business_scope.sql", import.meta.url), "utf8");
   assert.match(form, /state\.unregistered_options/);
+  assert.match(form, /Number\(option\.business_id\)===business/);
   assert.match(form, /name="note"/);
+  assert.match(pages, /Number\(option\.business_id\)===business/);
+  assert.match(store, /optionId,b\]\),'Tipo de producto no registrado inválido'/);
   assert.match(migration, /CREATE TABLE IF NOT EXISTS unregistered_options/);
+  assert.match(scopedMigration, /DELETE FROM unregistered_options/);
+  assert.match(scopedMigration, /business_id=2/);
 });
 
 test("el recibo offline conserva centavos COP sin agregar tres ceros", () => {

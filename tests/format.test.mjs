@@ -1,14 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  cop,
   lineTotal,
   cartTotal,
   productNeedsWeight,
   automaticProductQuantity,
   unregisteredLinePayload,
+  unregisteredCartLine,
   unregisteredTypes,
+  unregisteredTypesForBusiness,
   gainMargin,
 } from "../src/lib/format.js";
+
+test("los valores monetarios se muestran sin decimales", () => {
+  assert.equal(cop(350000), "$\u00a03.500");
+  assert.doesNotMatch(cop(350050), /,\d{2}$/);
+});
 
 test("dos litros a 4000 cuestan 8000", () => {
   const milk = { unit: "litro", qty: 2000, price: 400000, price_basis: 1000 };
@@ -66,6 +74,8 @@ test("calcula el margen de ganancia sobre el precio de venta", () => {
 
 test("producto no registrado usa únicamente el listado fijo solicitado", () => {
   assert.deepEqual(unregisteredTypes, ["OTROS", "DULCES DETAL", "PAPELERIA"]);
+  assert.deepEqual(unregisteredTypesForBusiness(1), ["OTROS", "DULCES DETAL", "PAPELERIA"]);
+  assert.deepEqual(unregisteredTypesForBusiness(2), ["OTROS"]);
   const payload = unregisteredLinePayload({
     unregistered: true,
     name: "DULCES DETAL",
@@ -74,4 +84,41 @@ test("producto no registrado usa únicamente el listado fijo solicitado", () => 
     discount: 0,
   });
   assert.equal(payload.description, "DULCES DETAL");
+});
+
+test("OTROS conserva la descripción y el precio editados", () => {
+  const payload = unregisteredLinePayload({
+    unregistered: true,
+    unregisteredType: "OTROS",
+    name: "Arena y transporte",
+    option_id: 9,
+    note: "Entrega en obra",
+    qty: 3,
+    originalPrice: 1850000,
+    discount: 0,
+  });
+  assert.deepEqual(payload, {
+    description: "Arena y transporte",
+    option_id: 9,
+    note: "Entrega en obra",
+    qty: 3,
+    price: 18500,
+    discount: 0,
+  });
+});
+
+test("OTROS calcula el total al guardarse en el carrito", () => {
+  const line = unregisteredCartLine({
+    id: "extra-prueba",
+    typeName: "OTROS",
+    customDescription: "Arena y transporte",
+    optionId: 9,
+    note: "Entrega en obra",
+    qty: 3,
+    price: 1850000,
+  });
+  assert.equal(line.name, "Arena y transporte");
+  assert.equal(line.price, 1850000);
+  assert.equal(line.total, 5550000);
+  assert.equal(cartTotal([line]), 5550000);
 });

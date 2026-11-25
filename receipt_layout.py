@@ -3,7 +3,7 @@ import textwrap
 
 
 def receipt_money(value):
-    return "$ " + f"{int(value or 0) / 100:,.2f}"
+    return "$ " + f"{round(int(value or 0) / 100):,.0f}"
 
 
 def line_total(line):

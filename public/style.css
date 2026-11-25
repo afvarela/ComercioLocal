@@ -142,3 +142,5 @@ dialog{border-top:5px solid var(--action)}.dialog-header{margin-bottom:19px}.clo
 .react-toast.error{top:18px;bottom:auto;background:#b42318;border-color:#ffb4ac;color:#fff;box-shadow:0 10px 35px #7a191955}
 @keyframes toast-in{from{opacity:0;transform:translate(-50%,-10px)}to{opacity:1;transform:translate(-50%,0)}}
 @media(max-width:760px){.checkout-dialog .payment-list{grid-template-columns:1fr}.checkout-dialog .payment-method:first-child{grid-column:auto}.checkout-dialog .payment-method{grid-template-columns:34px minmax(0,1fr) 130px}}
+/* La ferretería reutiliza el carrito lateral del mini market. */
+.hardware-sale-total.ticket{padding:0;overflow:hidden}.hardware-sale-total .cart-lines{min-height:180px}.hardware-sale-total .ticket-summary{margin-top:auto}.hardware-sale-workspace{min-height:420px}

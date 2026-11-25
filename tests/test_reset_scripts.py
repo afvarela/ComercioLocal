@@ -31,7 +31,7 @@ class ResetScriptsTest(unittest.TestCase):
             "finance_accounts": 8,
             "dairy_products": 2,
             "label_settings": 2,
-            "unregistered_options": 6,
+            "unregistered_options": 4,
             "businesses": 2,
         }
         actual = {

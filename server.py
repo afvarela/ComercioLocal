@@ -20,10 +20,10 @@ try:
     from reportlab.lib.pagesizes import letter
     from reportlab.lib.styles import getSampleStyleSheet
     from reportlab.lib.units import mm
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table as PdfTable, TableStyle
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table as PdfTable, TableStyle, Image as PdfImage
     from reportlab.lib import colors
 except ImportError:
-    letter=getSampleStyleSheet=mm=SimpleDocTemplate=Paragraph=Spacer=PdfTable=TableStyle=colors=None
+    letter=getSampleStyleSheet=mm=SimpleDocTemplate=Paragraph=Spacer=PdfTable=TableStyle=PdfImage=colors=None
 
 ROOT=Path(__file__).resolve().parent
 METHODS=['Efectivo','Nequi','Daviplata','Bancolombia','Datáfono']
@@ -125,6 +125,10 @@ class Store:
                     END;
                 """)
                 db.execute("INSERT INTO app_migrations(name) VALUES('0013_clean_product_search')")
+            if not db.execute("SELECT 1 FROM app_migrations WHERE name='0025_unregistered_options_business_scope'").fetchone():
+                db.execute("UPDATE unregistered_sale_lines SET option_id=NULL WHERE option_id IN (SELECT id FROM unregistered_options WHERE business_id=2 AND name IN ('DULCES DETAL','PAPELERIA'))")
+                db.execute("DELETE FROM unregistered_options WHERE business_id=2 AND name IN ('DULCES DETAL','PAPELERIA')")
+                db.execute("INSERT INTO app_migrations(name) VALUES('0025_unregistered_options_business_scope')")
             db.execute('PRAGMA journal_mode=WAL')
             # Additive migrations preserve all existing prices, quantities and sales.
             for table,column,definition in [('products','price_basis','INTEGER NOT NULL DEFAULT 1000'),('products','image','TEXT NOT NULL DEFAULT \'\''),('lots','cost_basis','INTEGER NOT NULL DEFAULT 1000'),('sale_lines','price_basis','INTEGER NOT NULL DEFAULT 1000')]:
@@ -159,6 +163,7 @@ class Store:
                 ('customers','request_id','TEXT'),
                 ('cash_moves','kind',"TEXT NOT NULL DEFAULT 'Movimiento de caja'"),
                 ('cash_moves','request_id','TEXT'),
+                ('collections','payment_id','INTEGER REFERENCES payments(id)'),
             ]:
                 if column not in [r['name'] for r in db.execute(f'PRAGMA table_info({table})')]:
                     db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {definition}')
@@ -227,8 +232,14 @@ class Store:
           COALESCE(SUM(CASE WHEN method='Nequi' THEN amount ELSE 0 END),0) nequi_total,
           COALESCE(SUM(CASE WHEN method='Efectivo' AND kind='Abono' THEN amount ELSE 0 END),0) cash_collections,
           COALESCE(SUM(CASE WHEN method='Nequi' AND kind='Abono' THEN amount ELSE 0 END),0) nequi_collections,
-          COALESCE(SUM(CASE WHEN method='Efectivo' AND amount<0 THEN -amount ELSE 0 END),0) cash_refunds,
-          COALESCE(SUM(CASE WHEN method='Nequi' AND amount<0 THEN -amount ELSE 0 END),0) nequi_refunds,
+          COALESCE(SUM(CASE WHEN method='Efectivo' AND kind IN ('Anulación','Devolución') AND amount<0 THEN -amount ELSE 0 END),0) cash_refunds,
+          COALESCE(SUM(CASE WHEN method='Nequi' AND kind IN ('Anulación','Devolución') AND amount<0 THEN -amount ELSE 0 END),0) nequi_refunds,
+          COALESCE(SUM(CASE WHEN method='Efectivo' AND kind='Depósito recibido' THEN amount ELSE 0 END),0) cash_deposits_received,
+          COALESCE(SUM(CASE WHEN method='Nequi' AND kind='Depósito recibido' THEN amount ELSE 0 END),0) nequi_deposits_received,
+          COALESCE(SUM(CASE WHEN method='Efectivo' AND kind='Depósito devuelto' THEN -amount ELSE 0 END),0) cash_deposits_returned,
+          COALESCE(SUM(CASE WHEN method='Nequi' AND kind='Depósito devuelto' THEN -amount ELSE 0 END),0) nequi_deposits_returned,
+          COALESCE(SUM(CASE WHEN method='Efectivo' AND kind='Corrección abono' THEN amount ELSE 0 END),0) cash_payment_corrections,
+          COALESCE(SUM(CASE WHEN method='Nequi' AND kind='Corrección abono' THEN amount ELSE 0 END),0) nequi_payment_corrections,
           COALESCE(SUM(CASE WHEN method='Efectivo' THEN amount ELSE 0 END),0) cash_payment_net
           FROM payments WHERE cash_id=?""",(cash_id,))
         moves=self.one(db,"""SELECT
@@ -238,7 +249,8 @@ class Store:
         last=self.one(db,'SELECT nequi_amount,decision,created FROM cash_nequi_reviews WHERE cash_id=? ORDER BY id DESC LIMIT 1',(cash_id,)) or {}
         cash_sales_net=payments['cash_sales']-payments['cash_refunds']; nequi_sales_net=payments['nequi_sales']-payments['nequi_refunds']
         expected_without_opening=payments['cash_payment_net']+moves['moves_net']; expected_total=c['opening']+expected_without_opening
-        return {'sales_total':sales['sales_total'],'collected_sales_total':cash_sales_net+nequi_sales_net,'received_total':cash_sales_net+nequi_sales_net+payments['cash_collections']+payments['nequi_collections'],'cash_income_total':cash_sales_net+payments['cash_collections'],'nequi_income_total':nequi_sales_net+payments['nequi_collections'],'cash_sales':payments['cash_sales'],'cash_sales_net':cash_sales_net,'nequi_sales':payments['nequi_sales'],'nequi_sales_net':nequi_sales_net,'nequi_total':payments['nequi_total'],'credit_sales':sales['credit_sales'],'cash_collections':payments['cash_collections'],'nequi_collections':payments['nequi_collections'],'cash_refunds':payments['cash_refunds'],'nequi_refunds':payments['nequi_refunds'],'adjustments_total':moves['adjustments_total'],'cash_moves_net':moves['moves_net'],'expected_total':expected_total,'expected_without_opening':expected_without_opening,'reviewed_nequi_amount':last.get('nequi_amount',0),'nequi_review_required':bool(payments['nequi_total']>last.get('nequi_amount',0))}
+        cash_collections_net=payments['cash_collections']+payments['cash_payment_corrections']; nequi_collections_net=payments['nequi_collections']+payments['nequi_payment_corrections']
+        return {'sales_total':sales['sales_total'],'collected_sales_total':cash_sales_net+nequi_sales_net,'received_total':cash_sales_net+nequi_sales_net+cash_collections_net+nequi_collections_net,'cash_income_total':cash_sales_net+cash_collections_net,'nequi_income_total':nequi_sales_net+nequi_collections_net,'cash_sales':payments['cash_sales'],'cash_sales_net':cash_sales_net,'nequi_sales':payments['nequi_sales'],'nequi_sales_net':nequi_sales_net,'nequi_total':payments['nequi_total'],'credit_sales':sales['credit_sales'],'cash_collections':payments['cash_collections'],'nequi_collections':payments['nequi_collections'],'cash_collections_net':cash_collections_net,'nequi_collections_net':nequi_collections_net,'cash_refunds':payments['cash_refunds'],'nequi_refunds':payments['nequi_refunds'],'cash_deposits_received':payments['cash_deposits_received'],'nequi_deposits_received':payments['nequi_deposits_received'],'cash_deposits_returned':payments['cash_deposits_returned'],'nequi_deposits_returned':payments['nequi_deposits_returned'],'cash_payment_corrections':payments['cash_payment_corrections'],'nequi_payment_corrections':payments['nequi_payment_corrections'],'adjustments_total':moves['adjustments_total'],'cash_moves_net':moves['moves_net'],'expected_total':expected_total,'expected_without_opening':expected_without_opening,'reviewed_nequi_amount':last.get('nequi_amount',0),'nequi_review_required':bool(payments['nequi_total']>last.get('nequi_amount',0))}
     def ensure_receivables(self,db,b,customer_id=None,sale_id=None):
         filters=['s.business_id=?','s.customer_id IS NOT NULL','s.original_debt>0']; args=[b]
         if customer_id is not None: filters.append('s.customer_id=?'); args.append(customer_id)
@@ -323,7 +335,8 @@ class Store:
                 FROM sales LEFT JOIN receivables r ON r.sale_id=sales.id
                 WHERE sales.business_id=? AND sales.status='active' GROUP BY sales.customer_id) s ON s.customer_id=c.id
               WHERE c.business_id=? ORDER BY c.name""",(b,b)) if include_customers else []
-            return {'user':u,'businesses':self.rows(db,'SELECT * FROM businesses WHERE id IN (%s)' % ','.join('?' for _ in json.loads(u['businesses'])),json.loads(u['businesses'])), 'products':products,'inactive_products':inactive_products,'lots':lots,'customers':customers,'cash':c,'unregistered_options':self.rows(db,'SELECT * FROM unregistered_options WHERE business_id=? AND (active=1 OR ?=1) ORDER BY active DESC,name',(b,int(u['role']=='admin'))),'finance_access':self.one(db,'SELECT * FROM finance_permissions WHERE user_id=? AND business_id=?',(u['id'],b)),'dairy_products':self.rows(db,'SELECT * FROM dairy_products WHERE active=1 ORDER BY id') if b==1 else [],'dairy_reservations':self.rows(db,"SELECT r.*,p.name product_name,p.unit FROM dairy_reservations r JOIN dairy_products p ON p.id=r.product_id WHERE r.status='Pendiente' ORDER BY r.created,r.id") if b==1 else [],'dairy_access':self.one(db,'SELECT * FROM dairy_permissions WHERE user_id=?',(u['id'],)) if b==1 else None,'smtp_configured':bool(os.getenv('POS_SMTP_HOST'))}
+            deposits=self.rows(db,"SELECT d.*,c.name customer,c.document customer_document,u.name operator FROM customer_deposits d JOIN customers c ON c.id=d.customer_id JOIN users u ON u.id=d.user_id WHERE d.business_id=? ORDER BY d.id DESC LIMIT 500",(b,))
+            return {'user':u,'businesses':self.rows(db,'SELECT * FROM businesses WHERE id IN (%s)' % ','.join('?' for _ in json.loads(u['businesses'])),json.loads(u['businesses'])), 'products':products,'inactive_products':inactive_products,'lots':lots,'customers':customers,'customer_deposits':deposits,'cash':c,'unregistered_options':self.rows(db,'SELECT * FROM unregistered_options WHERE business_id=? AND (active=1 OR ?=1) ORDER BY active DESC,name',(b,int(u['role']=='admin'))),'finance_access':self.one(db,'SELECT * FROM finance_permissions WHERE user_id=? AND business_id=?',(u['id'],b)),'dairy_products':self.rows(db,'SELECT * FROM dairy_products WHERE active=1 ORDER BY id') if b==1 else [],'dairy_reservations':self.rows(db,"SELECT r.*,p.name product_name,p.unit FROM dairy_reservations r JOIN dairy_products p ON p.id=r.product_id WHERE r.status='Pendiente' ORDER BY r.created,r.id") if b==1 else [],'dairy_access':self.one(db,'SELECT * FROM dairy_permissions WHERE user_id=?',(u['id'],)) if b==1 else None,'smtp_configured':bool(os.getenv('POS_SMTP_HOST'))}
     def inventory_lots(self,u,b):
         with self.connect() as db:
             lots=self.rows(db,"SELECT l.*,p.name,p.sku,p.barcode,p.unit FROM lots l JOIN products p ON p.id=l.product_id WHERE l.business_id=? AND l.qty>0 ORDER BY p.name,COALESCE(l.expires,'9999'),l.id",(b,))
@@ -336,11 +349,13 @@ class Store:
         for item in raw:
             p=self.scoped(db,'products',int(item['product_id']),b); require(p['active'],'Producto inactivo')
             q=quantity(item['qty'],p['unit']); require(q>0,'La cantidad debe ser mayor que cero')
-            if p['id'] in combined: combined[p['id']]['qty']+=q
-            else: combined[p['id']]={**p,'product_id':p['id'],'qty':q}
+            line_price=money(item['price']) if b==2 and item.get('price') not in (None,'') else p['price']
+            if p['id'] in combined:
+                require(combined[p['id']]['price']==line_price,'El mismo producto tiene precios diferentes'); combined[p['id']]['qty']+=q
+            else: combined[p['id']]={**p,'product_id':p['id'],'qty':q,'price':line_price}
         result=[]
         for p in combined.values():
-            p['total']=amount(p['qty'],p['price'],p['unit'],p['price_basis']); require(p['total']>0,'El total de cada producto debe ser mayor que cero')
+            p['total']=amount(p['qty'],p['price'],p['unit'],p['price_basis']); require(p['total']>0,f'Indique un precio válido para {p["name"]}')
             p['cost']=0; p['allocations']=[]
             if stock:
                 remaining=p['qty']
@@ -495,8 +510,10 @@ class Store:
                         selected.append({**pending_by_sale[sale_id],'requested':applied}); seen.add(sale_id)
                     require(value==sum(row['requested'] for row in selected),'La distribución no coincide con el valor recibido'); pending=selected
                 require(value<=sum(x['balance'] for x in pending),'El abono supera el saldo total del cliente')
-                collection=db.execute('INSERT INTO collections(business_id,customer_id,cash_id,user_id,created,amount,method,reference,request_id) VALUES(?,?,?,?,?,?,?,?,?)',(b,cid,c['id'],u['id'],now(),value,method,clean(d.get('reference')),request)).lastrowid
-                payment=db.execute("INSERT INTO payments(business_id,cash_id,user_id,created,method,amount,kind,reference) VALUES(?,?,?,?,?,?,'Abono',?)",(b,c['id'],u['id'],now(),method,value,clean(d.get('reference')))).lastrowid
+                payment_created=now()
+                collection=db.execute('INSERT INTO collections(business_id,customer_id,cash_id,user_id,created,amount,method,reference,request_id) VALUES(?,?,?,?,?,?,?,?,?)',(b,cid,c['id'],u['id'],payment_created,value,method,clean(d.get('reference')),request)).lastrowid
+                payment=db.execute("INSERT INTO payments(business_id,cash_id,user_id,created,method,amount,kind,reference) VALUES(?,?,?,?,?,?,'Abono',?)",(b,c['id'],u['id'],payment_created,method,value,clean(d.get('reference')))).lastrowid
+                db.execute('UPDATE collections SET payment_id=? WHERE id=?',(payment,collection))
                 remaining=value; applied_count=0
                 for rec in pending:
                     applied=rec['requested'] if isinstance(rec,dict) and 'requested' in rec else min(remaining,rec['balance']); new=rec['balance']-applied; status='Pagado' if new==0 else 'Parcialmente pagado'
@@ -509,15 +526,58 @@ class Store:
                 require(remaining==0,'No fue posible aplicar el pago completo; no se guardó ningún cambio')
                 balance=db.execute("SELECT COALESCE(SUM(balance),0) FROM receivables WHERE business_id=? AND customer_id=? AND balance>0 AND status!='Anulado'",(b,cid)).fetchone()[0]
                 result.update(id=collection,receipt='collection',allocations=applied_count,amount=value,balance=balance)
+            elif action=='correct_collection_method':
+                self.admin(u); c=self.cash(db,b); collection=self.one(db,'SELECT * FROM collections WHERE id=? AND business_id=?',(int(d.get('collection_id') or 0),b)); require(collection,'Abono no encontrado')
+                request=clean(d.get('request_id')) or secrets.token_urlsafe(18); existing=self.one(db,'SELECT id FROM payment_corrections WHERE request_id=?',(request,))
+                if existing: return {'ok':True,'id':existing['id']}
+                new_method=clean(d.get('new_method')); reason=clean(d.get('reason'),1000); require(new_method in METHODS and new_method!=collection['method'],'Seleccione un medio de pago diferente'); require(reason,'Escriba el motivo de la corrección')
+                payment=self.one(db,"SELECT * FROM payments WHERE id=? AND business_id=? AND kind IN ('Abono','Corrección abono') AND method=? AND amount=?",(collection.get('payment_id') or 0,b,collection['method'],collection['amount']))
+                if not payment: payment=self.one(db,"SELECT p.* FROM payments p WHERE p.business_id=? AND p.cash_id=? AND p.kind='Abono' AND p.method=? AND p.amount=? AND NOT EXISTS(SELECT 1 FROM collections linked WHERE linked.payment_id=p.id AND linked.id<>?) AND NOT EXISTS(SELECT 1 FROM payment_corrections used WHERE used.original_payment_id=p.id AND used.collection_id<>?) ORDER BY ABS(julianday(p.created)-julianday(?)),p.id DESC LIMIT 1",(b,collection['cash_id'],collection['method'],collection['amount'],collection['id'],collection['id'],collection['created']))
+                require(payment,'No fue posible localizar el movimiento de pago original')
+                created=now(); reference=f"Corrección RC-{collection['id']:06d}: {reason}"
+                db.execute("INSERT INTO payments(business_id,cash_id,user_id,created,method,amount,kind,reference) VALUES(?,?,?,?,?,?,'Corrección abono',?)",(b,c['id'],u['id'],created,collection['method'],-collection['amount'],reference))
+                replacement_payment=db.execute("INSERT INTO payments(business_id,cash_id,user_id,created,method,amount,kind,reference) VALUES(?,?,?,?,?,?,'Corrección abono',?)",(b,c['id'],u['id'],created,new_method,collection['amount'],reference)).lastrowid
+                correction=db.execute('INSERT INTO payment_corrections(business_id,collection_id,original_payment_id,original_cash_id,adjustment_cash_id,user_id,created,amount,old_method,new_method,reason,request_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(b,collection['id'],payment['id'],collection['cash_id'],c['id'],u['id'],created,collection['amount'],collection['method'],new_method,reason,request)).lastrowid
+                db.execute('UPDATE collections SET method=?,payment_id=? WHERE id=? AND business_id=?',(new_method,replacement_payment,collection['id'],b)); result.update(id=correction)
+            elif action=='deposit_create':
+                c=self.cash(db,b); request=clean(d.get('request_id')) or secrets.token_urlsafe(18); existing=self.one(db,'SELECT id FROM customer_deposits WHERE business_id=? AND request_id=?',(b,request))
+                if existing: return {'ok':True,'id':existing['id'],'receipt':'deposit'}
+                cid=int(d.get('customer_id') or 0); self.scoped(db,'customers',cid,b); value=money(d.get('amount')); method=clean(d.get('method')); description=clean(d.get('description'),1000); require(value>0,'Ingrese un valor mayor que cero'); require(method in METHODS,'Medio de pago inválido'); require(description,'Escriba la descripción del depósito')
+                number=db.execute('SELECT COALESCE(MAX(number),0)+1 FROM customer_deposits WHERE business_id=?',(b,)).fetchone()[0]; created=now()
+                deposit=db.execute('INSERT INTO customer_deposits(business_id,number,customer_id,cash_id,user_id,created,original_amount,returned_amount,balance,received_method,product_note,description,status,request_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(b,number,cid,c['id'],u['id'],created,value,0,value,method,clean(d.get('product_note'),500),description,'Pendiente',request)).lastrowid
+                db.execute("INSERT INTO payments(business_id,cash_id,user_id,created,method,amount,kind,reference) VALUES(?,?,?,?,?,?,'Depósito recibido',?)",(b,c['id'],u['id'],created,method,value,f'DEP-{number:06d}')); result.update(id=deposit,receipt='deposit')
+            elif action=='deposit_return':
+                self.admin(u); c=self.cash(db,b); request=clean(d.get('request_id')) or secrets.token_urlsafe(18); existing=self.one(db,'SELECT id FROM deposit_returns WHERE request_id=?',(request,))
+                if existing: return {'ok':True,'id':existing['id'],'receipt':'deposit_return'}
+                deposit=self.one(db,'SELECT * FROM customer_deposits WHERE id=? AND business_id=?',(int(d.get('deposit_id') or 0),b)); require(deposit,'Depósito no encontrado'); value=money(d.get('amount')); method=clean(d.get('method')); reason=clean(d.get('reason'),1000); require(0<value<=deposit['balance'],'La devolución supera el saldo disponible'); require(method in METHODS,'Medio de pago inválido'); require(reason,'Escriba el motivo de la devolución')
+                if method=='Efectivo': require(self.expected(db,c)>=value,'No hay efectivo suficiente para la devolución')
+                created=now(); returned=deposit['returned_amount']+value; balance=deposit['balance']-value; status='Devuelto' if balance==0 else 'Parcial'
+                return_id=db.execute('INSERT INTO deposit_returns(business_id,deposit_id,cash_id,user_id,created,amount,method,reason,request_id) VALUES(?,?,?,?,?,?,?,?,?)',(b,deposit['id'],c['id'],u['id'],created,value,method,reason,request)).lastrowid
+                changed=db.execute('UPDATE customer_deposits SET returned_amount=?,balance=?,status=? WHERE id=? AND business_id=? AND balance>=?',(returned,balance,status,deposit['id'],b,value)); require(changed.rowcount==1,'El depósito cambió; actualice e intente nuevamente')
+                db.execute("INSERT INTO payments(business_id,cash_id,user_id,created,method,amount,kind,reference) VALUES(?,?,?,?,?,?,'Depósito devuelto',?)",(b,c['id'],u['id'],created,method,-value,f'DEV-DEP-{deposit["number"]:06d}: {reason}')); result.update(id=return_id,receipt='deposit_return')
             elif action=='quote':
                 require(b==2,'Las cotizaciones están disponibles en ferretería'); raw=d.get('lines') or []; lines=self.lines(db,b,raw,False) if raw else []
                 for item in d.get('unregistered_lines') or []:
                     q=quantity(item.get('qty',1),'und'); price=money(item.get('price')); description=clean(item.get('description')) or 'OTROS'; require(q>0 and price>0,'Revise el producto no registrado de la cotización')
-                    note=clean(item.get('note'),500); lines.append({'product_id':None,'option_id':int(item.get('option_id') or 0) or None,'note':note,'unregistered':True,'name':description+(f' · {note}' if note else ''),'description':note or 'Concepto sin control de inventario','sku':'NO-CATALOGADO','unit':'und','qty':q,'price':price,'price_basis':1,'total':q*price,'cost':0,'allocations':[]})
+                    option_id=int(item.get('option_id') or 0) or None
+                    if option_id: require(self.one(db,'SELECT id FROM unregistered_options WHERE id=? AND business_id=?',(option_id,b)),'Tipo de producto no registrado inválido')
+                    note=clean(item.get('note'),500); lines.append({'product_id':None,'option_id':option_id,'note':note,'unregistered':True,'name':description,'description':note or 'Concepto sin control de inventario','sku':'NO-CATALOGADO','unit':'und','qty':q,'price':price,'price_basis':1,'total':q*price,'cost':0,'allocations':[]})
                 require(lines,'Agregue productos a la cotización'); cid=d.get('customer_id') or None
                 if cid: self.scoped(db,'customers',cid,b)
                 valid=iso(d.get('valid_until')); require(valid>=today(),'La vigencia no puede estar en el pasado')
-                result['id']=db.execute('INSERT INTO quotes(business_id,customer_id,user_id,created,valid_until,lines,total,note) VALUES(?,?,?,?,?,?,?,?)',(b,cid,u['id'],now(),valid,json.dumps(lines),sum(l['total'] for l in lines),clean(d.get('note'),1000))).lastrowid; result['receipt']='quote'
+                quote_id=int(d.get('quote_id') or 0); total=sum(l['total'] for l in lines); serialized=json.dumps(lines); note=clean(d.get('note'),1000)
+                if quote_id:
+                    quote=self.scoped(db,'quotes',quote_id,b); require(not quote['converted_sale'],'No se puede editar una cotización convertida en venta')
+                    require(not self.one(db,'SELECT id FROM sales WHERE business_id=? AND quote_id=?',(b,quote_id)),'No se puede editar una cotización relacionada con una venta')
+                    db.execute('UPDATE quotes SET customer_id=?,valid_until=?,lines=?,total=?,note=? WHERE id=? AND business_id=?',(cid,valid,serialized,total,note,quote_id,b)); result.update(id=quote_id,updated=True)
+                else: result['id']=db.execute('INSERT INTO quotes(business_id,customer_id,user_id,created,valid_until,lines,total,note) VALUES(?,?,?,?,?,?,?,?)',(b,cid,u['id'],now(),valid,serialized,total,note)).lastrowid
+                result['receipt']='quote'
+            elif action=='delete_quote':
+                require(b==2,'Las cotizaciones están disponibles únicamente en ferretería'); quote=self.scoped(db,'quotes',int(d.get('quote_id') or 0),b); reason=clean(d.get('reason'),500)
+                require(reason,'Escriba el motivo de eliminación'); require(not quote['converted_sale'],'No se puede eliminar una cotización convertida en venta')
+                require(not self.one(db,'SELECT id FROM sales WHERE business_id=? AND quote_id=?',(b,quote['id'])),'No se puede eliminar una cotización relacionada con una venta')
+                db.execute("DELETE FROM document_emails WHERE business_id=? AND kind='quote' AND document_id=?",(b,quote['id']))
+                db.execute('DELETE FROM quotes WHERE id=? AND business_id=?',(quote['id'],b)); result.update(id=quote['id'],deleted=True,reason=reason)
             elif action=='sale':
                 request=clean(d.get('request_id')); require(len(request)>=16,'Identificador de venta inválido')
                 old=self.one(db,'SELECT id,number,created FROM sales WHERE business_id=? AND request_id=?',(b,request))
@@ -553,8 +613,13 @@ class Store:
                 payments=d.get('payments',[]); require(isinstance(payments,list) and len(payments)<=20,'Medios de pago inválidos')
                 parts=[]
                 for p in payments:
-                    require(p['method'] in METHODS,'Medio de pago inválido'); val=money(p['amount'])
+                    require(p['method'] in METHODS or p['method']=='Saldo a favor','Medio de pago inválido'); val=money(p['amount'])
                     if val: parts.append((p['method'],val,clean(p.get('reference'))))
+                deposit_value=sum(p[1] for p in parts if p[0]=='Saldo a favor')
+                if deposit_value:
+                    require(customer,'Seleccione el cliente dueño del saldo a favor')
+                    available=db.execute("SELECT COALESCE(SUM(balance),0) FROM customer_deposits WHERE business_id=? AND customer_id=? AND balance>0",(b,cid)).fetchone()[0]
+                    require(deposit_value<=available,'El valor supera el saldo a favor disponible del cliente')
                 paid=sum(p[1] for p in parts); require(paid>=dairy_total,'Los lácteos deben quedar pagados completamente'); debt=max(0,total-max(0,paid-dairy_total)); change=max(0,paid-grand_total); cash=sum(p[1] for p in parts if p[0]=='Efectivo')
                 require(change<=cash,'El excedente solo puede devolverse del efectivo recibido')
                 if debt:
@@ -577,6 +642,15 @@ class Store:
                 for x in clean_extras:
                     db.execute('INSERT INTO unregistered_sale_lines(sale_id,option_id,description,note,qty,unit,price,discount,total) VALUES(?,?,?,?,?,?,?,?,?)',(sid,x['option_id'],x['description'],x['note'],x['qty'],x['unit'],x['price'],x['discount'],x['total']))
                 sale_time=now()
+                remaining_deposit=deposit_value
+                if remaining_deposit:
+                    for deposit in self.rows(db,"SELECT * FROM customer_deposits WHERE business_id=? AND customer_id=? AND balance>0 ORDER BY created,id",(b,cid)):
+                        applied=min(remaining_deposit,deposit['balance']); balance=deposit['balance']-applied; status='Aplicado' if balance==0 else 'Parcial'
+                        db.execute('UPDATE customer_deposits SET balance=?,status=? WHERE id=? AND business_id=?',(balance,status,deposit['id'],b))
+                        db.execute('INSERT INTO deposit_applications(business_id,deposit_id,sale_id,user_id,created,amount,request_id) VALUES(?,?,?,?,?,?,?)',(b,deposit['id'],sid,u['id'],sale_time,applied,f'{request}:deposit:{deposit["id"]}'))
+                        remaining_deposit-=applied
+                        if not remaining_deposit: break
+                    require(remaining_deposit==0,'No fue posible aplicar el saldo a favor completo')
                 for x in dairy: db.execute('INSERT INTO dairy_sale_lines(sale_id,product_id,qty,price,total,created,user_id) VALUES(?,?,?,?,?,?,?)',(sid,x['id'],x['qty'],x['price'],x['total'],sale_time,u['id']))
                 for x in dairy:
                     if x.get('reservation_id'): db.execute("UPDATE dairy_reservations SET status='Vendida',sale_id=?,updated=? WHERE id=? AND status='Pendiente'",(sid,sale_time,x['reservation_id']))
@@ -617,6 +691,10 @@ class Store:
                         db.execute('INSERT INTO stock_moves(business_id,product_id,lot_id,user_id,created,qty,kind,reference,cost,cost_basis,balance_before,balance_after,note,request_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(b,l['product_id'],a['lot_id'],u['id'],now(),a['qty'],'Anulación de venta',f'VTA-{s["number"]:06d}',lot['cost'],lot['cost_basis'],balance-a['qty'],balance,clean(d['reason']),f'void-sale:{s["id"]}:stock:{l["product_id"]}:{a["lot_id"]}'))
                 for p in self.rows(db,'SELECT * FROM payments WHERE sale_id=?',(s['id'],)):
                     db.execute('INSERT INTO payments(business_id,sale_id,cash_id,user_id,created,method,amount,kind,reference) VALUES(?,?,?,?,?,?,?,?,?)',(b,s['id'],c['id'],u['id'],now(),p['method'],-p['amount'],'Anulación',clean(d['reason'])))
+                for application in self.rows(db,'SELECT * FROM deposit_applications WHERE sale_id=? AND business_id=?',(s['id'],b)):
+                    deposit=self.one(db,'SELECT * FROM customer_deposits WHERE id=? AND business_id=?',(application['deposit_id'],b)); require(deposit,'Depósito aplicado no encontrado')
+                    restored=deposit['balance']+application['amount']; require(restored<=deposit['original_amount']-deposit['returned_amount'],'El saldo del depósito no se puede restaurar automáticamente')
+                    db.execute('UPDATE customer_deposits SET balance=?,status=? WHERE id=? AND business_id=?',(restored,'Pendiente' if deposit['returned_amount']==0 else 'Parcial',deposit['id'],b))
                 db.execute("UPDATE sales SET status='void',debt=0,void_reason=? WHERE id=?",(clean(d['reason']),s['id'])); db.execute("UPDATE dairy_sale_lines SET status='void' WHERE sale_id=?",(s['id'],))
                 receivable=self.one(db,'SELECT * FROM receivables WHERE sale_id=?',(s['id'],))
                 if receivable:
@@ -722,11 +800,15 @@ class Store:
     def history(self,u,b,start,end):
         start=iso(start); end=iso(end); require(start<=end,'Rango de fechas inválido')
         with self.connect() as db:
-            sales=self.rows(db,"SELECT s.*,s.total+COALESCE(s.dairy_total,0) receipt_total,c.name customer,c.phone customer_phone,c.document customer_document,c.email customer_email,u.name operator,COALESCE((SELECT GROUP_CONCAT(method||': '||printf('%.2f',amount/100.0),' · ') FROM (SELECT method,SUM(amount) amount FROM (SELECT method,amount FROM payments WHERE sale_id=s.id AND amount>0 UNION ALL SELECT method,amount FROM dairy_payments WHERE sale_id=s.id AND amount>0) GROUP BY method)),'Fiado') payment_methods FROM sales s LEFT JOIN customers c ON c.id=s.customer_id JOIN users u ON u.id=s.user_id WHERE s.business_id=? AND (s.total>0 OR COALESCE(s.dairy_total,0)>0) AND date(s.created,'-5 hours') BETWEEN ? AND ? ORDER BY s.id DESC",(b,start,end))
+            sales=self.rows(db,"SELECT s.*,s.total+COALESCE(s.dairy_total,0) receipt_total,c.name customer,c.phone customer_phone,c.document customer_document,c.email customer_email,u.name operator,COALESCE((SELECT GROUP_CONCAT(method||': '||printf('%.0f',amount/100.0),' · ') FROM (SELECT method,SUM(amount) amount FROM (SELECT method,amount FROM payments WHERE sale_id=s.id AND amount>0 UNION ALL SELECT method,amount FROM dairy_payments WHERE sale_id=s.id AND amount>0) GROUP BY method)),'Fiado') payment_methods FROM sales s LEFT JOIN customers c ON c.id=s.customer_id JOIN users u ON u.id=s.user_id WHERE s.business_id=? AND (s.total>0 OR COALESCE(s.dairy_total,0)>0) AND date(s.created,'-5 hours') BETWEEN ? AND ? ORDER BY s.id DESC",(b,start,end))
             debts=self.rows(db,"SELECT s.*,COALESCE(r.balance,s.debt) debt,c.name customer,c.phone,c.document FROM sales s LEFT JOIN receivables r ON r.sale_id=s.id JOIN customers c ON c.id=s.customer_id WHERE s.business_id=? AND COALESCE(r.balance,s.debt)>0 AND COALESCE(r.status,'Pendiente')!='Anulado' AND s.status='active' ORDER BY s.due,s.id",(b,))
             if u['role']!='admin':
                 for s in sales+debts: s.pop('cost',None)
             result={'sales':sales,'debts':debts,'credit_sales':self.rows(db,"SELECT s.id,s.number,s.created,s.customer_id,c.name customer,s.original_debt,s.debt,s.status FROM sales s JOIN customers c ON c.id=s.customer_id WHERE s.business_id=? AND s.original_debt>0 AND s.status='active' AND date(s.created,'-5 hours') BETWEEN ? AND ? ORDER BY s.created DESC,s.id DESC",(b,start,end)),'collections':self.rows(db,"SELECT x.*,c.name customer,c.document,u.name operator FROM collections x JOIN customers c ON c.id=x.customer_id JOIN users u ON u.id=x.user_id WHERE x.business_id=? AND date(x.created,'-5 hours') BETWEEN ? AND ? ORDER BY x.id DESC",(b,start,end)),'receivable_moves':self.rows(db,'SELECT m.*,c.name customer FROM receivable_moves m JOIN customers c ON c.id=m.customer_id WHERE m.business_id=? ORDER BY m.id DESC LIMIT 500',(b,)),'quotes':self.rows(db,'SELECT q.id,q.created,q.valid_until,q.total,q.converted_sale,c.name customer,c.phone customer_phone,c.email customer_email FROM quotes q LEFT JOIN customers c ON c.id=q.customer_id WHERE q.business_id=? ORDER BY q.id DESC',(b,)), 'cash_sessions':self.rows(db,'SELECT * FROM cash_sessions WHERE business_id=? ORDER BY id DESC LIMIT 200',(b,)), 'emails':self.rows(db,'SELECT * FROM document_emails WHERE business_id=? ORDER BY id DESC LIMIT 100',(b,)), 'purchases':self.rows(db,'SELECT p.*,u.name operator FROM purchases p JOIN users u ON u.id=p.user_id WHERE p.business_id=? ORDER BY p.id DESC',(b,)), 'purchase_lines':self.rows(db,'SELECT pl.*,p.name,p.unit,pu.number purchase_number,pu.supplier,pu.status purchase_status FROM purchase_lines pl JOIN products p ON p.id=pl.product_id JOIN purchases pu ON pu.id=pl.purchase_id WHERE pu.business_id=? ORDER BY pl.id DESC',(b,)), 'purchase_returns':self.rows(db,'SELECT r.*,u.name operator FROM purchase_returns r JOIN users u ON u.id=r.user_id WHERE r.business_id=? ORDER BY r.id DESC',(b,)), 'sale_lines':self.rows(db,"SELECT l.*,p.category,s.number sale_number,s.status sale_status,c.name customer FROM sale_lines l JOIN sales s ON s.id=l.sale_id JOIN products p ON p.id=l.product_id LEFT JOIN customers c ON c.id=s.customer_id WHERE s.business_id=? AND date(s.created,'-5 hours') BETWEEN ? AND ? ORDER BY l.id DESC",(b,start,end)), 'sales_returns':self.rows(db,'SELECT r.*,u.name operator FROM sales_returns r JOIN users u ON u.id=r.user_id WHERE r.business_id=? ORDER BY r.id DESC',(b,))}
+            result['customer_deposits']=self.rows(db,"SELECT d.*,c.name customer,c.document customer_document,u.name operator FROM customer_deposits d JOIN customers c ON c.id=d.customer_id JOIN users u ON u.id=d.user_id WHERE d.business_id=? AND date(d.created,'-5 hours') BETWEEN ? AND ? ORDER BY d.id DESC",(b,start,end))
+            result['deposit_returns']=self.rows(db,"SELECT r.*,d.number deposit_number,c.name customer,u.name operator FROM deposit_returns r JOIN customer_deposits d ON d.id=r.deposit_id JOIN customers c ON c.id=d.customer_id JOIN users u ON u.id=r.user_id WHERE r.business_id=? AND date(r.created,'-5 hours') BETWEEN ? AND ? ORDER BY r.id DESC",(b,start,end))
+            result['deposit_applications']=self.rows(db,"SELECT a.*,d.number deposit_number,s.number sale_number,c.name customer,u.name operator FROM deposit_applications a JOIN customer_deposits d ON d.id=a.deposit_id JOIN sales s ON s.id=a.sale_id JOIN customers c ON c.id=d.customer_id JOIN users u ON u.id=a.user_id WHERE a.business_id=? AND date(a.created,'-5 hours') BETWEEN ? AND ? ORDER BY a.id DESC",(b,start,end))
+            result['payment_corrections']=self.rows(db,"SELECT x.*,c.name customer,u.name operator FROM payment_corrections x JOIN collections co ON co.id=x.collection_id JOIN customers c ON c.id=co.customer_id JOIN users u ON u.id=x.user_id WHERE x.business_id=? AND date(x.created,'-5 hours') BETWEEN ? AND ? ORDER BY x.id DESC",(b,start,end))
             if u['role']=='admin':
                 result['stock_moves']=self.rows(db,"SELECT m.*,p.name,p.sku,p.barcode,p.unit,l.code,u.name operator FROM stock_moves m JOIN products p ON p.id=m.product_id JOIN lots l ON l.id=m.lot_id JOIN users u ON u.id=m.user_id WHERE m.business_id=? AND date(m.created,'-5 hours') BETWEEN ? AND ? ORDER BY m.id DESC",(b,start,end))
                 result['payments']=self.rows(db,"SELECT method,kind,SUM(amount) amount FROM payments WHERE business_id=? AND date(created,'-5 hours') BETWEEN ? AND ? GROUP BY method,kind",(b,start,end))
@@ -829,13 +911,19 @@ class Store:
             data=self.one(db,'SELECT * FROM collections WHERE id=? AND business_id=?',(id,b)); require(data,'Recaudo no encontrado')
             data.update(title='Recibo de abono a cartera',code=f'RC-{id:06d}',balance=db.execute('SELECT COALESCE(SUM(balance),0) FROM receivables WHERE customer_id=?',(data['customer_id'],)).fetchone()[0])
             data['allocations']=self.rows(db,'SELECT a.*,s.number FROM collection_allocations a JOIN sales s ON s.id=a.sale_id WHERE a.collection_id=? ORDER BY a.id',(id,))
+        elif kind=='deposit':
+            data=self.one(db,'SELECT * FROM customer_deposits WHERE id=? AND business_id=?',(id,b)); require(data,'Depósito no encontrado')
+            data.update(title='Recibo de depósito de cliente',code=f'DEP-{data["number"]:06d}',amount=data['original_amount'],method=data['received_method'])
+        elif kind=='deposit_return':
+            data=self.one(db,'SELECT r.*,d.customer_id,d.number,d.balance,d.description,d.product_note FROM deposit_returns r JOIN customer_deposits d ON d.id=r.deposit_id WHERE r.id=? AND r.business_id=?',(id,b)); require(data,'Devolución de depósito no encontrada')
+            data.update(title='Devolución de depósito',code=f'DEV-DEP-{data["number"]:06d}')
         else: raise ValueError('Recibo inválido')
         data['operator']=db.execute('SELECT name FROM users WHERE id=?',(data['user_id'],)).fetchone()[0]
         data['customer']=self.scoped(db,'customers',data['customer_id'],b) if data.get('customer_id') else None
         return business,data
     def receipt(self,b,kind,id):
         with self.connect() as db: business,d=self.receipt_data(db,b,kind,id)
-        e=lambda x:html.escape(str(x or '')); fmt=lambda x:'$ '+f'{x/100:,.2f}'; rows=[]
+        e=lambda x:html.escape(str(x or '')); fmt=lambda x:'$ '+f'{round(x/100):,.0f}'; rows=[]
         if kind=='quote':
             customer=d.get('customer') or {}; table=[]
             for l in d.get('lines',[]):
@@ -853,6 +941,12 @@ class Store:
             rows.append('<hr><h2>Abono '+fmt(d['amount'])+'</h2><p>Medio de pago<strong>'+e(d['method'])+'</strong></p>')
             for a in d['allocations']: rows.append('<p>Factura #'+str(a['number'])+'<strong>'+fmt(a['amount'])+'</strong><br>Saldo: '+fmt(a['balance_after'])+'</p>')
             rows.append('<p><b>Saldo total del cliente</b><strong>'+fmt(d['balance'])+'</strong></p>')
+        if kind=='deposit':
+            rows.append('<hr><h2>Depósito '+fmt(d['original_amount'])+'</h2><p>Medio de pago<strong>'+e(d['received_method'])+'</strong></p><p>Descripción<br>'+e(d['description'])+'</p>')
+            if d.get('product_note'): rows.append('<p>Producto relacionado<br>'+e(d['product_note'])+'</p>')
+            rows.append('<p><b>Saldo disponible</b><strong>'+fmt(d['balance'])+'</strong></p>')
+        if kind=='deposit_return':
+            rows.append('<hr><h2>Devolución '+fmt(d['amount'])+'</h2><p>Medio de entrega<strong>'+e(d['method'])+'</strong></p><p>Motivo<br>'+e(d['reason'])+'</p><p><b>Saldo del depósito</b><strong>'+fmt(d['balance'])+'</strong></p>')
         if kind=='sale':
             if d.get('cash_received'):
                 rows.append('<p>Efectivo recibido<strong>'+fmt(d['cash_received'])+'</strong></p><p>Cambio entregado<strong>'+fmt(d['change_given'])+'</strong></p>')
@@ -869,8 +963,13 @@ class Store:
             if d['cash_collections'] or d['nequi_collections']:
                 rows.append(cash_row('ABONOS RECIBIDOS','','cash-heading'))
                 rows.append(cash_row('Abonos en efectivo',fmt(d['cash_collections']))+cash_row('Abonos por Nequi',fmt(d['nequi_collections'])))
+            if d['cash_deposits_received'] or d['nequi_deposits_received'] or d['cash_deposits_returned'] or d['nequi_deposits_returned']:
+                rows.append(cash_row('DEPÓSITOS DE CLIENTES','','cash-heading'))
+                rows.append(cash_row('Recibidos en efectivo',fmt(d['cash_deposits_received']))+cash_row('Recibidos por Nequi',fmt(d['nequi_deposits_received']))+cash_row('Devueltos en efectivo','- '+fmt(d['cash_deposits_returned']))+cash_row('Devueltos por Nequi','- '+fmt(d['nequi_deposits_returned'])))
+            if d['cash_payment_corrections'] or d['nequi_payment_corrections']:
+                rows.append(cash_row('CORRECCIONES MEDIO DE PAGO','','cash-heading')+cash_row('Ajuste neto efectivo',signed(d['cash_payment_corrections']))+cash_row('Ajuste neto Nequi',signed(d['nequi_payment_corrections'])))
             rows.append(cash_row('CUADRE DE EFECTIVO','','cash-heading'))
-            rows.append(cash_row('Base de apertura','+ '+fmt(d['opening']))+cash_row('Efectivo de ventas','+ '+fmt(d['cash_sales']))+cash_row('Abonos en efectivo','+ '+fmt(d['cash_collections']))+cash_row('Devoluciones en efectivo','- '+fmt(d['cash_refunds'])))
+            rows.append(cash_row('Base de apertura','+ '+fmt(d['opening']))+cash_row('Efectivo de ventas','+ '+fmt(d['cash_sales']))+cash_row('Abonos en efectivo','+ '+fmt(d['cash_collections']))+cash_row('Depósitos recibidos','+ '+fmt(d['cash_deposits_received']))+cash_row('Depósitos devueltos','- '+fmt(d['cash_deposits_returned']))+cash_row('Correcciones de medio',signed(d['cash_payment_corrections']))+cash_row('Devoluciones en efectivo','- '+fmt(d['cash_refunds'])))
             for m in d['moves']:
                 move_label='Salida / traslado de efectivo' if m.get('kind')=='Ajuste efectivo y Nequi' else ('Entrada de efectivo' if m['amount']>=0 else 'Salida de efectivo')
                 rows.append('<p class="cash-row"><span>'+e(move_label)+'<small>'+e(m['reason'])+'<br>'+e(m['created'])+' · '+e(m['operator'])+'</small></span><strong>'+signed(m['amount'])+'</strong></p>')
@@ -885,17 +984,21 @@ class Store:
         with self.connect() as db: business,d=self.receipt_data(db,b,'quote',id)
         if not SimpleDocTemplate:
             customer=d.get('customer') or {}; lines=[business['name'].upper(),f"NIT: {business['nit']}",business['address'],business['phone'],'',f"COTIZACION {d['code']}",f"Fecha: {d['created'][:10]}    Valida hasta: {d['valid_until']}",f"Cliente: {customer.get('name','Consumidor final')}",'','CODIGO     DESCRIPCION                         CANT.       PRECIO       SUBTOTAL','-'*92]
-            for item in d['lines']: lines.append(f"{item['sku'][:10]:10} {item['name'][:34]:34} {item['qty']:8} ${item['price']/100:10,.2f} ${item['total']/100:12,.2f}")
-            lines += ['-'*92,f"TOTAL: ${d['total']/100:,.2f}",'',f"Observaciones: {d['note'] or 'Precios sujetos a la vigencia indicada.'}",'Este documento es una cotizacion comercial y no constituye factura.']
+            for item in d['lines']: lines.append(f"{item['sku'][:10]:10} {item['name'][:34]:34} {item['qty']:8} ${round(item['price']/100):10,.0f} ${round(item['total']/100):12,.0f}")
+            lines += ['-'*92,f"TOTAL: ${round(d['total']/100):,.0f}",'',f"Observaciones: {d['note'] or 'Precios sujetos a la vigencia indicada.'}",'Este documento es una cotizacion comercial y no constituye factura.']
             return simple_pdf(lines)
         out=io.BytesIO(); doc=SimpleDocTemplate(out,pagesize=letter,rightMargin=16*mm,leftMargin=16*mm,topMargin=16*mm,bottomMargin=16*mm)
-        styles=getSampleStyleSheet(); story=[Paragraph(html.escape(business['name']),styles['Title']),Paragraph(f"NIT: {html.escape(business['nit'])}<br/>{html.escape(business['address'])}<br/>{html.escape(business['phone'])}<br/>{html.escape(business.get('email',''))}",styles['Normal']),Spacer(1,7*mm),Paragraph(f"<b>COTIZACIÓN {d['code']}</b>",styles['Heading1']),Paragraph(f"Fecha: {d['created'][:10]} · Válida hasta: {d['valid_until']} · Vendedor: {html.escape(d['operator'])}",styles['Normal'])]
+        styles=getSampleStyleSheet(); logo=ROOT/'public'/'ferremontanitas-logo.png'; story=[]
+        if logo.exists():
+            image=PdfImage(str(logo),width=135*mm,height=45.1*mm); image.hAlign='CENTER'; story += [image,Spacer(1,3*mm)]
+        else: story += [Paragraph(html.escape(business['name']),styles['Title'])]
+        story += [Paragraph(f"NIT: {html.escape(business['nit'])}<br/>{html.escape(business['address'])}<br/>{html.escape(business['phone'])}<br/>{html.escape(business.get('email',''))}",styles['Normal']),Spacer(1,7*mm),Paragraph(f"<b>COTIZACIÓN {d['code']}</b>",styles['Heading1']),Paragraph(f"Fecha: {d['created'][:10]} · Válida hasta: {d['valid_until']} · Vendedor: {html.escape(d['operator'])}",styles['Normal'])]
         if d.get('customer'): story += [Spacer(1,4*mm),Paragraph(f"<b>Cliente:</b> {html.escape(d['customer']['name'])} · {html.escape(d['customer']['document'])}<br/>{html.escape(d['customer']['phone'])} · {html.escape(d['customer']['email'])}",styles['Normal'])]
         data=[['Código','Descripción','Cant.','Unidad','P. unitario','Subtotal']]
         for l in d['lines']:
             q=l['qty']/1000 if l['unit'] in ('m','litro','libra') else l['qty']; unit=('libra' if l.get('price_basis',1000)==500 else 'kg') if l['unit']=='g' else l['unit']
-            data.append([l['sku'],l['name'],f'{q:g}',unit,f"${l['price']/100:,.2f}",f"${l['total']/100:,.2f}"])
-        table=PdfTable(data,colWidths=[25*mm,65*mm,16*mm,18*mm,27*mm,27*mm],repeatRows=1); table.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#273219')),('TEXTCOLOR',(0,0),(-1,0),colors.white),('GRID',(0,0),(-1,-1),.35,colors.HexColor('#cdd5ce')),('VALIGN',(0,0),(-1,-1),'TOP'),('ALIGN',(2,1),(-1,-1),'RIGHT'),('FONTSIZE',(0,0),(-1,-1),8),('BOTTOMPADDING',(0,0),(-1,0),7),('TOPPADDING',(0,0),(-1,0),7)])); story += [Spacer(1,7*mm),table,Spacer(1,7*mm),Paragraph(f"<para alignment='right'><b>TOTAL: ${d['total']/100:,.2f}</b></para>",styles['Heading2']),Paragraph(f"<b>Observaciones y condiciones:</b><br/>{html.escape(d['note'] or 'Precios sujetos a vigencia. No reserva inventario.')}",styles['Normal'])]; doc.build(story); return out.getvalue()
+            data.append([l['sku'],l['name'],f'{q:g}',unit,f"${round(l['price']/100):,.0f}",f"${round(l['total']/100):,.0f}"])
+        table=PdfTable(data,colWidths=[25*mm,65*mm,16*mm,18*mm,27*mm,27*mm],repeatRows=1); table.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#273219')),('TEXTCOLOR',(0,0),(-1,0),colors.white),('GRID',(0,0),(-1,-1),.35,colors.HexColor('#cdd5ce')),('VALIGN',(0,0),(-1,-1),'TOP'),('ALIGN',(2,1),(-1,-1),'RIGHT'),('FONTSIZE',(0,0),(-1,-1),8),('BOTTOMPADDING',(0,0),(-1,0),7),('TOPPADDING',(0,0),(-1,0),7)])); story += [Spacer(1,7*mm),table,Spacer(1,7*mm),Paragraph(f"<para alignment='right'><b>TOTAL: ${round(d['total']/100):,.0f}</b></para>",styles['Heading2']),Paragraph(f"<b>Observaciones y condiciones:</b><br/>{html.escape(d['note'] or 'Precios sujetos a vigencia. No reserva inventario.')}",styles['Normal'])]; doc.build(story); return out.getvalue()
     def invoice(self,b,id):
         require(b==2,'La factura tamaño carta está disponible únicamente en ferretería')
         with self.connect() as db: business,data=self.receipt_data(db,b,'sale',id)
@@ -906,7 +1009,7 @@ class Store:
         return invoice_pdf(business,data)
     def receipt_text(self,b,kind,id):
         with self.connect() as db: business,d=self.receipt_data(db,b,kind,id)
-        width=38 if business['receipt_width']==80 else 28; fmt=lambda x:f'$ {x/100:,.2f}'
+        width=38 if business['receipt_width']==80 else 28; fmt=lambda x:f'$ {round(x/100):,.0f}'
         value_width=min(13,max(10,width//3)); label_width=width-value_width-1
         row=lambda label,value: str(label)[:label_width].ljust(label_width)+' '+str(value)[:value_width].rjust(value_width)
         wrap=lambda value:textwrap.wrap(str(value or ''),width) or ['']
@@ -918,6 +1021,8 @@ class Store:
         if kind not in ('cash','cash_open'):
             for p in d.get('payments',[]): out.append(row(f"{p.get('kind','')} {p['method']}",fmt(p['amount'])))
         if kind=='collection': out += [row('Abono',fmt(d['amount'])),*wrap(f"Medio: {d['method']}"),row('Saldo cliente',fmt(d['balance']))]
+        if kind=='deposit': out += [row('Deposito',fmt(d['original_amount'])),*wrap(f"Medio: {d['received_method']}"),*wrap(d['description']),row('Saldo disponible',fmt(d['balance']))]
+        if kind=='deposit_return': out += [row('Devolucion',fmt(d['amount'])),*wrap(f"Medio: {d['method']}"),*wrap(d['reason']),row('Saldo deposito',fmt(d['balance']))]
         if kind=='sale':
             if d.get('cash_received'): out += [row('Efectivo recibido',fmt(d['cash_received'])),row('Cambio entregado',fmt(d['change_given']))]
             out += [row('Saldo fiado',fmt(d['debt']))]
@@ -928,7 +1033,11 @@ class Store:
             out += ['RESUMEN DE VENTAS',*cash_lines('TOTAL VENTAS',cash_fmt(d['collected_sales_total'])),*cash_lines('Ventas netas efectivo',cash_fmt(d['cash_sales_net'])),*cash_lines('Ventas netas Nequi',cash_fmt(d['nequi_sales_net'])),*cash_lines('Ventas fiadas',cash_fmt(d['credit_sales']))]
             if d['cash_collections'] or d['nequi_collections']:
                 out += ['ABONOS RECIBIDOS',*cash_lines('Abonos en efectivo',cash_fmt(d['cash_collections'])),*cash_lines('Abonos por Nequi',cash_fmt(d['nequi_collections']))]
-            out += ['CUADRE DE EFECTIVO',*cash_lines('Efectivo de ventas','+ '+cash_fmt(d['cash_sales'])),*cash_lines('Abonos en efectivo','+ '+cash_fmt(d['cash_collections'])),*cash_lines('Devoluciones en efectivo','- '+cash_fmt(d['cash_refunds']))]
+            if d['cash_deposits_received'] or d['nequi_deposits_received'] or d['cash_deposits_returned'] or d['nequi_deposits_returned']:
+                out += ['DEPOSITOS DE CLIENTES',*cash_lines('Recibidos efectivo',cash_fmt(d['cash_deposits_received'])),*cash_lines('Recibidos Nequi',cash_fmt(d['nequi_deposits_received'])),*cash_lines('Devueltos efectivo','- '+cash_fmt(d['cash_deposits_returned'])),*cash_lines('Devueltos Nequi','- '+cash_fmt(d['nequi_deposits_returned']))]
+            if d['cash_payment_corrections'] or d['nequi_payment_corrections']:
+                out += ['CORRECCIONES MEDIO PAGO',*cash_lines('Ajuste neto efectivo',signed(d['cash_payment_corrections'])),*cash_lines('Ajuste neto Nequi',signed(d['nequi_payment_corrections']))]
+            out += ['CUADRE DE EFECTIVO',*cash_lines('Efectivo de ventas','+ '+cash_fmt(d['cash_sales'])),*cash_lines('Abonos en efectivo','+ '+cash_fmt(d['cash_collections'])),*cash_lines('Depositos recibidos','+ '+cash_fmt(d['cash_deposits_received'])),*cash_lines('Depositos devueltos','- '+cash_fmt(d['cash_deposits_returned'])),*cash_lines('Correcciones medio',signed(d['cash_payment_corrections'])),*cash_lines('Devoluciones efectivo','- '+cash_fmt(d['cash_refunds']))]
             for move in d['moves']:
                 move_label='Salida / traslado efectivo' if move.get('kind')=='Ajuste efectivo y Nequi' else ('Entrada de efectivo' if move['amount']>=0 else 'Salida de efectivo')
                 out += [*cash_lines(move_label,signed(move['amount'])),*wrap(move['reason']),*wrap(f"{move['created']} · {move['operator']}")]
@@ -987,7 +1096,7 @@ class Handler(BaseHTTPRequestHandler):
             else: d={}
             if path=='/api/status' and not post:
                 with self.store.connect() as db: setup=not bool(db.execute('SELECT 1 FROM users WHERE active=1').fetchone())
-                return self.respond(200,{'setup':setup,'version':'3.5.0'})
+                return self.respond(200,{'setup':setup,'version':'3.6.0'})
             if path=='/api/setup' and post: return self.respond(200,self.store.setup(d))
             if path=='/api/login' and post:
                 key=self.client_address[0]; attempts=[x for x in self.attempts.get(key,[]) if x>time.time()-300]; require(len(attempts)<10,'Espere cinco minutos antes de intentar nuevamente'); attempts.append(time.time()); self.attempts[key]=attempts

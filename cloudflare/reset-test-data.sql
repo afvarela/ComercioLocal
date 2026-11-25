@@ -94,7 +94,7 @@ INSERT INTO label_settings(business_id) SELECT id FROM businesses;
 INSERT INTO unregistered_options(business_id,name,active)
 SELECT id,'OTROS',1 FROM businesses;
 INSERT INTO unregistered_options(business_id,name,active)
-SELECT id,'DULCES DETAL',1 FROM businesses;
+SELECT id,'DULCES DETAL',1 FROM businesses WHERE id=1;
 INSERT INTO unregistered_options(business_id,name,active)
-SELECT id,'PAPELERIA',1 FROM businesses;
+SELECT id,'PAPELERIA',1 FROM businesses WHERE id=1;
 

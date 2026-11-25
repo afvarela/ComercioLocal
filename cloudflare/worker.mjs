@@ -6,6 +6,7 @@ import {financeState,financeCommand,financePermission} from './finance.mjs';
 import {dairyState,dairyCommand,dairyPermission} from './dairy.mjs';
 import {logisticsState,saleOptions,logisticsCommand,dispatchText,dispatchHtml,labelsHtml} from './logistics.mjs';
 import {invoiceHtml,invoicePdf} from './invoice.mjs';
+import {quotePdf} from './quote.mjs';
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'SAMEORIGIN','Referrer-Policy':'same-origin','Strict-Transport-Security':'max-age=31536000'};
 function json(data,status=200,extra={}){return new Response(JSON.stringify(data),{status,headers:{...headers,'Content-Type':'application/json; charset=utf-8',...extra}});}
 const hash=v=>createHash('sha256').update(v).digest('hex');
@@ -16,9 +17,9 @@ export default {async fetch(request,env){
  const url=new URL(request.url),path=url.pathname,q=url.searchParams,post=request.method==='POST';
  metrics=instrumentDatabase(env.DB,path,env.D1_METRICS==='1');env={...env,DB:metrics.db};
  if(!['GET','POST','HEAD'].includes(request.method))return json({error:'Método no permitido'},405);
- if(path==='/api/status')return json({setup:!(await one(env.DB,'SELECT 1 present FROM users WHERE active=1 LIMIT 1')),cloud:true,version:'3.5.0'});
+ if(path==='/api/status')return json({setup:!(await one(env.DB,'SELECT 1 present FROM users WHERE active=1 LIMIT 1')),cloud:true,version:'3.6.0'});
  if(path.startsWith('/images/')){check(/^\/images\/[a-z0-9-]+\.(jpg|jpeg|png|webp|svg)$/.test(path),'Imagen invalida');const name=path.slice('/images/'.length),object=await env.IMAGES.get('products/'+name);if(!object)return env.ASSETS.fetch(request);const h=new Headers(headers);object.writeHttpMetadata(h);const extension=name.split('.').pop(),types={jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',webp:'image/webp',svg:'image/svg+xml; charset=utf-8'};h.set('Content-Type',types[extension]);h.set('ETag',object.httpEtag);h.set('Cache-Control','public,max-age=86400');return new Response(object.body,{headers:h});}
- if(!post&&!path.startsWith('/api/')&&!['/receipt','/receipt.txt','/invoice','/invoice.pdf','/dispatch','/dispatch.txt'].includes(path))return env.ASSETS.fetch(request);
+ if(!post&&!path.startsWith('/api/')&&!['/receipt','/receipt.txt','/quote.pdf','/invoice','/invoice.pdf','/dispatch','/dispatch.txt'].includes(path))return env.ASSETS.fetch(request);
  let d={};if(post){check(request.headers.get('X-POS-Request')==='1','Solicitud no autorizada');check(request.headers.get('Origin')===url.origin,'Origen no permitido');const text=await request.text();check(text.length<=1048576,'Solicitud demasiado grande');d=JSON.parse(text);}
  if(path==='/api/setup'&&post){
   const username=clean(d.username).toLowerCase(),name=clean(d.name);
@@ -68,6 +69,7 @@ export default {async fetch(request,env){
  if(path==='/api/command'&&post){const action=d.action,payload=d.data||{};if(['sale','initial_stock','receive','waste','void_sale','void_purchase','purchase_return','manual_purchase_return','sale_return'].includes(action))failure={db:env.DB,u,b,action,payload};const result=await command(env.DB,u,b,action,payload);failure=null;return json(result);}
  if(path==='/receipt'&&!post)return new Response(await receipt(env.DB,b,q.get('kind'),Number(q.get('id'))),{headers:{...headers,'Content-Type':'text/html; charset=utf-8'}});
  if(path==='/receipt.txt'&&!post)return new Response(await receiptText(env.DB,b,q.get('kind'),Number(q.get('id'))),{headers:{...headers,'Content-Type':'text/plain; charset=utf-8'}});
+ if(path==='/quote.pdf'&&!post){const id=Number(q.get('id')),logoResponse=await env.ASSETS.fetch(new Request(new URL('/ferremontanitas-logo.jpg',url.origin))),logoBytes=logoResponse.ok?new Uint8Array(await logoResponse.arrayBuffer()):null,file=await quotePdf(env.DB,b,id,logoBytes);return new Response(file,{headers:{...headers,'Content-Type':'application/pdf','Content-Disposition':`attachment; filename="cotizacion-ferreteria-${String(id).padStart(6,'0')}.pdf"`}});}
  if(path==='/invoice'&&!post)return new Response(await invoiceHtml(env.DB,b,Number(q.get('id'))),{headers:{...headers,'Content-Type':'text/html; charset=utf-8'}});
  if(path==='/invoice.pdf'&&!post){const id=Number(q.get('id')),file=await invoicePdf(env.DB,b,id);return new Response(file,{headers:{...headers,'Content-Type':'application/pdf','Content-Disposition':`attachment; filename="factura-ferreteria-${String(id).padStart(6,'0')}.pdf"`}});}
  if(path==='/dispatch'&&!post)return new Response(await dispatchHtml(env.DB,b,Number(q.get('id'))),{headers:{...headers,'Content-Type':'text/html; charset=utf-8'}});

@@ -34,26 +34,32 @@ def movement(db,user,business,account,amount,direction,kind,concept,effective,so
 
 BANK_METHODS=(('Efectivo','efectivo'),('Nequi','nequi'),('Bancolombia','bancolombia'))
 def sync_bank_closures(db,business):
-    """Postea una sola vez las ventas netas de cada caja cerrada al banco contable."""
-    pending=rows(db,"""SELECT c.id cash_id,c.closed closed_at,COALESCE(c.closed_by,c.user_id) posted_by,
-        COALESCE(SUM(CASE WHEN p.method='Efectivo' AND p.sale_id IS NOT NULL AND p.kind!='Abono' THEN p.amount ELSE 0 END),0) efectivo,
-        COALESCE(SUM(CASE WHEN p.method='Nequi' AND p.sale_id IS NOT NULL AND p.kind!='Abono' THEN p.amount ELSE 0 END),0) nequi,
-        COALESCE(SUM(CASE WHEN p.method='Bancolombia' AND p.sale_id IS NOT NULL AND p.kind!='Abono' THEN p.amount ELSE 0 END),0) bancolombia
-        FROM cash_sessions c LEFT JOIN payments p ON p.cash_id=c.id
-        WHERE c.business_id=? AND c.closed IS NOT NULL
-          AND NOT EXISTS(SELECT 1 FROM finance_bank_closures x WHERE x.business_id=c.business_id AND x.cash_id=c.id)
-        GROUP BY c.id,c.closed,c.closed_by,c.user_id ORDER BY c.id""",(business,))
-    if not pending: return
+    """Sincroniza ventas, abonos y correcciones de cada caja cerrada con el banco contable."""
+    closes=rows(db,"""SELECT calculated.*,x.id closure_id FROM (SELECT c.business_id,c.id cash_id,c.closed closed_at,COALESCE(c.closed_by,c.user_id) posted_by,
+        COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.cash_id=c.id AND p.method='Efectivo' AND p.kind IN ('Venta','Devolución','Anulación')),0)+COALESCE((SELECT SUM(a.amount) FROM collections a WHERE a.business_id=c.business_id AND a.cash_id=c.id AND a.method='Efectivo'),0) efectivo,
+        COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.cash_id=c.id AND p.method='Nequi' AND p.kind IN ('Venta','Devolución','Anulación')),0)+COALESCE((SELECT SUM(a.amount) FROM collections a WHERE a.business_id=c.business_id AND a.cash_id=c.id AND a.method='Nequi'),0) nequi,
+        COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.cash_id=c.id AND p.method='Bancolombia' AND p.kind IN ('Venta','Devolución','Anulación')),0)+COALESCE((SELECT SUM(a.amount) FROM collections a WHERE a.business_id=c.business_id AND a.cash_id=c.id AND a.method='Bancolombia'),0) bancolombia
+        FROM cash_sessions c WHERE c.business_id=? AND c.closed IS NOT NULL) calculated
+        LEFT JOIN finance_bank_closures x ON x.business_id=calculated.business_id AND x.cash_id=calculated.cash_id
+        WHERE x.id IS NULL OR x.efectivo!=calculated.efectivo OR x.nequi!=calculated.nequi OR x.bancolombia!=calculated.bancolombia OR x.total!=(calculated.efectivo+calculated.nequi+calculated.bancolombia)
+        ORDER BY calculated.cash_id""",(business,))
+    if not closes: return
     accounts={item['name']:item for item in rows(db,'SELECT * FROM finance_accounts WHERE business_id=? AND active=1',(business,))}
-    for close in pending:
+    for close in closes:
         total=sum(close[column] for _,column in BANK_METHODS)
-        db.execute('INSERT INTO finance_bank_closures(business_id,cash_id,closed_at,efectivo,nequi,bancolombia,total,posted_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)',(business,close['cash_id'],close['closed_at'],close['efectivo'],close['nequi'],close['bancolombia'],total,close['posted_by'],now()))
+        if close['closure_id']:
+            db.execute('UPDATE finance_bank_closures SET closed_at=?,efectivo=?,nequi=?,bancolombia=?,total=?,posted_by=? WHERE id=?',(close['closed_at'],close['efectivo'],close['nequi'],close['bancolombia'],total,close['posted_by'],close['closure_id']))
+        else:
+            db.execute('INSERT INTO finance_bank_closures(business_id,cash_id,closed_at,efectivo,nequi,bancolombia,total,posted_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)',(business,close['cash_id'],close['closed_at'],close['efectivo'],close['nequi'],close['bancolombia'],total,close['posted_by'],now()))
         effective=str(close['closed_at'])[:10]
         for method,column in BANK_METHODS:
-            signed=int(close[column] or 0)
-            if not signed or method not in accounts: continue
-            direction=1 if signed>0 else -1; value=abs(signed); account=accounts[method]
-            movement(db,{'id':close['posted_by']},business,account['id'],value,direction,'Ventas de caja cerrada',f'{method} · cierre de caja #{close["cash_id"]}',effective,'cash_close',close['cash_id'],f'bank-close:{close["cash_id"]}:{account["id"]}')
+            if method not in accounts: continue
+            signed=int(close[column] or 0); account=accounts[method]; request=f'bank-close:{close["cash_id"]}:{account["id"]}'
+            registered_move=one(db,'SELECT id FROM finance_movements WHERE business_id=? AND request_id=?',(business,request))
+            if registered_move:
+                db.execute("UPDATE finance_movements SET effective_date=?,kind='Ingresos de caja cerrada',concept=?,source_type='cash_close',source_id=?,direction=?,amount=?,status=? WHERE id=? AND business_id=?",(effective,f'{method} · ventas y abonos · cierre de caja #{close["cash_id"]}',close['cash_id'],1 if signed>=0 else -1,abs(signed), 'confirmed' if signed else 'void',registered_move['id'],business))
+            elif signed:
+                movement(db,{'id':close['posted_by']},business,account['id'],abs(signed),1 if signed>0 else -1,'Ingresos de caja cerrada',f'{method} · ventas y abonos · cierre de caja #{close["cash_id"]}',effective,'cash_close',close['cash_id'],request)
 
 def finance_state(store,user,business,start='2000-01-01',end='2999-12-31'):
     with store.connect() as db:
@@ -74,7 +80,9 @@ def finance_state(store,user,business,start='2000-01-01',end='2999-12-31'):
         bank_sales=one(db,'SELECT COALESCE(SUM(efectivo),0) efectivo,COALESCE(SUM(nequi),0) nequi,COALESCE(SUM(bancolombia),0) bancolombia FROM finance_bank_closures WHERE business_id=?',(business,))
         bank_spent={item['account']:item['amount'] for item in rows(db,"SELECT a.name account,COALESCE(SUM(p.amount),0) amount FROM finance_accounts a LEFT JOIN finance_invoice_payments p ON p.account_id=a.id AND p.business_id=? AND p.status='confirmed' WHERE a.business_id=? AND a.name IN ('Efectivo','Nequi','Bancolombia') GROUP BY a.id,a.name",(business,business))}
         bank={method:{'sales':bank_sales[column],'spent':bank_spent.get(method,0),'balance':bank_sales[column]-bank_spent.get(method,0)} for method,column in BANK_METHODS}
-        bank['total']=sum(item['balance'] for item in bank.values())
+        bank['total']=sum(bank[method]['balance'] for method,_ in BANK_METHODS)
+        invoice_expenses=sum(item['total'] for item in invoices); other_outflows=one(db,"SELECT COALESCE(SUM(amount),0) n FROM finance_movements WHERE business_id=? AND direction=-1 AND status='confirmed' AND COALESCE(source_type,'') NOT IN ('invoice','transfer','cash_close')",(business,))['n']
+        bank['invoice_expenses']=invoice_expenses; bank['other_outflows']=other_outflows; bank['expenses']=invoice_expenses+other_outflows
         used=one(db,"SELECT COALESCE(SUM(amount),0) n FROM finance_reinvestment_uses WHERE business_id=? AND status='confirmed'",(business,))['n']; accrued=sum(x['reinvestment'] for x in profits)
         month=date.today().isoformat()[:7]; monthly=[x for x in moves if x['effective_date'].startswith(month)]
         return {'permission':one(db,'SELECT * FROM finance_permissions WHERE user_id=? AND business_id=?',(user['id'],business)),'settings':one(db,'SELECT * FROM finance_settings WHERE business_id=?',(business,)),'accounts':accounts,'invoices':invoices,'bank':bank,'bank_closures':bank_closures,'employees':employees,'payrolls':payrolls,'profits':profits,'beneficiaries':rows(db,'SELECT * FROM finance_beneficiaries WHERE business_id=? AND active=1 ORDER BY name',(business,)),'movements':moves,'reconciliations':rows(db,'SELECT r.*,a.name account FROM finance_reconciliations r JOIN finance_accounts a ON a.id=r.account_id WHERE r.business_id=? ORDER BY r.id DESC LIMIT 100',(business,)),'summary':{'total':sum(x['balance'] for x in accounts),'invoice_pending':sum(max(0,x['total']-x['paid']) for x in invoices),'payroll_pending':sum(max(0,x['net_total']-x['paid']) for x in payrolls),'reinvestment_accrued':accrued,'reinvestment_used':used,'reinvestment_available':accrued-used,'distribution_pending':sum(max(0,x['available_distribution']-x['distributed']) for x in profits),'income':sum(x['amount'] for x in monthly if x['direction']==1),'expense':sum(x['amount'] for x in monthly if x['direction']==-1)}}

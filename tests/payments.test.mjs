@@ -53,3 +53,10 @@ test("centavos no producen diferencia por error binario", () => {
   assert.equal(v.Efectivo, "500");
   assert.equal(paymentState(100030, v).remaining, 0);
 });
+test("el saldo a favor puede combinarse con efectivo sin duplicar el pago", () => {
+  const available = ["Efectivo", "Nequi", "Daviplata", "Bancolombia", "Datáfono", "Saldo a favor"];
+  let values = initialPayments(200000, available);
+  values = updatePayment(200000, values, "Saldo a favor", "750", available);
+  assert.equal(values.Efectivo, "1250");
+  assert.equal(paymentState(200000, values, available).paid, 200000);
+});

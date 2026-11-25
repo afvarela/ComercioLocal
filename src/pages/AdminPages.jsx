@@ -547,11 +547,12 @@ export function Customers({ state, history = {}, business, admin, onAction, star
           />
         </Panel>
         <Panel title="Abonos recibidos">
-          <Table headers={["Fecha", "Cliente", "Abono", "Medio", "Referencia", "Recibo"]} rows={(history.collections || []).map((item) => [
-            dt(item.created), item.customer, cop(item.amount), item.method, item.reference || "—", <Button onClick={() => onAction("receipt_collection", item.id)}>Ver</Button>,
+          <Table headers={["Fecha", "Cliente", "Abono", "Medio", "Referencia", "Acciones"]} rows={(history.collections || []).map((item) => [
+            dt(item.created), item.customer, cop(item.amount), item.method, item.reference || "—", <div className="actions"><Button onClick={() => onAction("receipt_collection", item.id)}>Ver</Button>{admin&&<Button onClick={() => onAction("correct_collection_method", item.id)}>Corregir medio</Button>}</div>,
           ])} />
           {!(history.collections || []).length && <Notice info>No hay abonos de cartera en el período seleccionado.</Notice>}
         </Panel>
+        {admin&&!!(history.payment_corrections||[]).length&&<Panel title="Correcciones de medio de pago"><Table headers={["Fecha","Cliente","Abono","Medio anterior","Medio corregido","Motivo","Usuario"]} rows={history.payment_corrections.map(item=>[dt(item.created),item.customer,cop(item.amount),item.old_method,item.new_method,item.reason,item.operator])}/></Panel>}
         <Panel title="Directorio de clientes">
           <Table
             headers={[
@@ -603,6 +604,20 @@ export function Customers({ state, history = {}, business, admin, onAction, star
       </div>
     </>
   );
+}
+
+export function Deposits({ state, history = {}, admin, onAction, start, end, onDates }) {
+  const [search,setSearch]=useState(""),[status,setStatus]=useState("");
+  const needle=normalize(search), deposits=history.customer_deposits || state.customer_deposits || [];
+  const filtered=deposits.filter(item=>(!needle||normalize(`${item.customer||""} ${item.customer_document||""} ${item.description||""} ${item.product_note||""}`).includes(needle))&&(!status||item.status===status));
+  return <>
+    <Head title="Depósitos de clientes" subtitle="Dinero recibido a cuenta, separado de ventas e inventario."><Button primary onClick={()=>onAction("deposit_create")}>+ Registrar depósito</Button></Head>
+    <div className="report-filter-bar"><Field name="deposit_search" label="Buscar cliente o detalle" value={search} onChange={event=>setSearch(event.target.value)} placeholder="Nombre, documento, producto o descripción"/><label>Estado<select value={status} onChange={event=>setStatus(event.target.value)}><option value="">Todos</option><option>Pendiente</option><option>Parcial</option><option>Aplicado</option><option>Devuelto</option></select></label><DateRange start={start} end={end} onApply={onDates}/></div>
+    <Panel title="Historial de depósitos"><Table headers={["Número / fecha","Cliente","Recibido","Usado en ventas","Devuelto","Saldo","Medio","Estado","Acciones"]} rows={filtered.map(item=>[
+      <>DEP-{String(item.number).padStart(6,"0")}<small>{dt(item.created)}</small></>,<>{item.customer}<small>{item.customer_document||"Sin documento"}</small></>,cop(item.original_amount),cop(Math.max(0,Number(item.original_amount)-Number(item.returned_amount)-Number(item.balance))),cop(item.returned_amount),cop(item.balance),item.received_method,<Badge tone={item.status==="Devuelto"||item.status==="Aplicado"?"":item.status==="Parcial"?"warn":"blue"}>{item.status}</Badge>,<div className="actions"><Button onClick={()=>onAction("receipt_deposit",item.id)}>Recibo</Button>{admin&&item.balance>0&&<Button onClick={()=>onAction("deposit_return",item.id)}>Devolver</Button>}</div>
+    ])}/>{!filtered.length&&<Notice info>No hay depósitos que coincidan con los filtros.</Notice>}</Panel>
+    {!!(history.deposit_returns||[]).length&&<Panel className="subsection" title="Devoluciones"><Table headers={["Fecha","Depósito","Cliente","Valor","Medio","Motivo","Recibo"]} rows={history.deposit_returns.map(item=>[dt(item.created),`DEP-${String(item.deposit_number).padStart(6,"0")}`,item.customer,cop(item.amount),item.method,item.reason,<Button onClick={()=>onAction("receipt_deposit_return",item.id)}>Ver</Button>])}/></Panel>}
+  </>;
 }
 
 export function Guarantors({ state, onBack }) {
@@ -661,12 +676,17 @@ export function Cash({ state, history, business, admin, onAction }) {
             {
               label: "Nequi recibido en el turno",
               value: cop(c.nequi_total || 0),
-              note: `Ventas netas ${cop(c.nequi_sales_net ?? c.nequi_sales ?? 0)} + abonos ${cop(c.nequi_collections || 0)}${c.nequi_refunds ? ` · devoluciones ${cop(c.nequi_refunds)}` : ""}. No se cuenta como efectivo.`,
+              note: `Ventas netas ${cop(c.nequi_sales_net ?? c.nequi_sales ?? 0)} + abonos corregidos ${cop(c.nequi_collections_net ?? c.nequi_collections ?? 0)}${c.nequi_refunds ? ` · devoluciones ${cop(c.nequi_refunds)}` : ""}. No se cuenta como efectivo.`,
             },
             {
               label: "Efectivo del turno (sin base)",
               value: cop(c.expected_without_opening || 0),
               note: "Entradas de efectivo menos salidas reales",
+            },
+            {
+              label: "Depósitos de clientes",
+              value: cop((c.cash_deposits_received||0)+(c.nequi_deposits_received||0)-(c.cash_deposits_returned||0)-(c.nequi_deposits_returned||0)),
+              note: `Recibidos: efectivo ${cop(c.cash_deposits_received||0)} · Nequi ${cop(c.nequi_deposits_received||0)}. Devueltos: ${cop((c.cash_deposits_returned||0)+(c.nequi_deposits_returned||0))}. No son ventas.`,
             },
             {
               label: "Base de apertura",
@@ -907,7 +927,7 @@ export function Quotes({ history, onAction }) {
       <Notice info>
         Arma los productos en el punto de venta y pulsa Guardar cotización. No
         se descuenta inventario hasta confirmar la venta. Al convertir se
-        revisan precios y existencias actuales.
+        validan las existencias y se conservan los precios cotizados.
       </Notice>
       <Panel>
         <Table
@@ -945,9 +965,22 @@ export function Quotes({ history, onAction }) {
               <Button onClick={() => onAction("quote_whatsapp", q.id)}>
                 WhatsApp
               </Button>
+              {!q.converted_sale && (
+                <Button onClick={() => onAction("edit_quote", q.id)}>
+                  Editar
+                </Button>
+              )}
               {!q.converted_sale && q.valid_until >= localDate() && (
                 <Button onClick={() => onAction("convert_quote", q.id)}>
                   Convertir a venta
+                </Button>
+              )}
+              {!q.converted_sale && (
+                <Button
+                  className="danger"
+                  onClick={() => onAction("delete_quote", q.id)}
+                >
+                  Eliminar
                 </Button>
               )}
             </div>,
@@ -1104,8 +1137,8 @@ export function Settings({ state, history, business, onAction }) {
         />
       </Panel>
       <Panel className="subsection" title="Opciones de producto no registrado" action={<Button onClick={() => onAction("new_unregistered_option")}>+ Nueva opción</Button>}>
-        <p className="muted">Estas opciones aparecen en el punto de venta. Puede editar su nombre o desactivarlas sin alterar ventas anteriores.</p>
-        <Table headers={["Opción","Estado","Acción"]} rows={(state.unregistered_options || []).map((option)=>[
+        <p className="muted">Estas opciones pertenecen únicamente a <b>{b.name}</b> y aparecen solo en su punto de venta. Puede editarlas o desactivarlas sin alterar ventas anteriores.</p>
+        <Table headers={["Opción","Estado","Acción"]} rows={(state.unregistered_options || []).filter((option)=>Number(option.business_id)===business).map((option)=>[
           option.name,
           <Badge tone={option.active?"":"red"}>{option.active?"Activa":"Desactivada"}</Badge>,
           <Button onClick={()=>onAction("edit_unregistered_option",option.id)}>Editar</Button>,

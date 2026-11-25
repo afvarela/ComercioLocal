@@ -28,7 +28,7 @@ def dairy_state(store,user,start=None,end=None):
         lines=rows(db,"""SELECT l.*,p.name,p.unit,s.number sale_number,u.name operator,
           COALESCE((SELECT SUM(r.qty) FROM dairy_returns r WHERE r.line_id=l.id),0) returned_qty,
           COALESCE((SELECT SUM(r.amount) FROM dairy_returns r WHERE r.line_id=l.id),0) returned_amount,
-          COALESCE((SELECT GROUP_CONCAT(method||': '||printf('%.2f',amount/100.0),' · ') FROM (SELECT method,SUM(amount) amount FROM (SELECT method,amount FROM payments WHERE sale_id=l.sale_id AND amount>0 UNION ALL SELECT method,amount FROM dairy_payments WHERE sale_id=l.sale_id AND amount>0) GROUP BY method)),'Sin pago registrado') payment_methods
+          COALESCE((SELECT GROUP_CONCAT(method||': '||printf('%.0f',amount/100.0),' · ') FROM (SELECT method,SUM(amount) amount FROM (SELECT method,amount FROM payments WHERE sale_id=l.sale_id AND amount>0 UNION ALL SELECT method,amount FROM dairy_payments WHERE sale_id=l.sale_id AND amount>0) GROUP BY method)),'Sin pago registrado') payment_methods
           FROM dairy_sale_lines l JOIN dairy_products p ON p.id=l.product_id JOIN sales s ON s.id=l.sale_id JOIN users u ON u.id=l.user_id
           WHERE substr(l.created,1,10) BETWEEN ? AND ? ORDER BY l.created DESC,l.id DESC""",(start,end))
         closures=rows(db,'SELECT c.*,u.name operator FROM dairy_closures c JOIN users u ON u.id=c.closed_by WHERE c.day BETWEEN ? AND ? ORDER BY c.day DESC',(start,end))

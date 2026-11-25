@@ -6,11 +6,14 @@ export const methods = [
   "Datáfono",
 ];
 export const unregisteredTypes = ["OTROS", "DULCES DETAL", "PAPELERIA"];
+export const unregisteredTypesForBusiness = (business) =>
+  Number(business) === 1 ? unregisteredTypes : ["OTROS"];
 export const cop = (x) =>
   new Intl.NumberFormat("es-CO", {
     style: "currency",
     currency: "COP",
-    maximumFractionDigits: 2,
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 0,
   }).format((x || 0) / 100);
 export function localDate(offset = 0) {
   const d = new Date();
@@ -60,6 +63,26 @@ export const unregisteredLinePayload = (line) => ({
   price: Number(line.originalPrice ?? line.price ?? 0) / 100,
   discount: Number(line.discount || 0) / 100,
 });
+export const unregisteredCartLine = ({ id, typeName, customDescription = "", optionId = null, note = "", qty: lineQty, price: linePrice }) => {
+  const quantity = Number(lineQty), price = Number(linePrice);
+  return {
+    id,
+    unregistered: true,
+    unregisteredType: typeName,
+    customDescription,
+    option_id: optionId,
+    name: customDescription || typeName,
+    note,
+    qty: quantity,
+    unit: "und",
+    price,
+    originalPrice: price,
+    discount: 0,
+    total: quantity * price,
+    price_basis: 1,
+    description: note || "Producto no registrado · no afecta inventario",
+  };
+};
 export const gainMargin = (price, cost) => {
   const selling = Number(price) || 0, purchase = Number(cost) || 0;
   return selling > 0 ? ((selling - purchase) / selling) * 100 : 0;

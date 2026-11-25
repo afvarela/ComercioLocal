@@ -48,7 +48,7 @@ function rememberResponse(business, path, result) {
 const offlineAction = (path, data) => path === "/api/command" ? data?.action : path === "/api/logistics-command" && data?.action === "status" ? "logistics_status" : "";
 const isOfflineSale = (path, data) => offlineAction(path, data) === "sale" && data?.data?.request_id;
 const isOfflineCustomer = (path, data) => offlineAction(path, data) === "customer" && !data?.data?.id && data?.data?.request_id;
-const isOfflineOperation = (path, data) => ["sale", "open_cash", "logistics_status"].includes(offlineAction(path, data)) || isOfflineCustomer(path, data);
+const isOfflineOperation = (path, data) => ["sale", "open_cash", "logistics_status", "deposit_create", "deposit_return", "correct_collection_method"].includes(offlineAction(path, data)) || isOfflineCustomer(path, data);
 export const pendingSales = () => read(QUEUE, []);
 const recentlySyncedSales = () => read(SYNCED_SALES, []);
 export const savedLocalSale = (business, requestId) =>
@@ -129,6 +129,7 @@ export function projectOfflineState(value, business) {
   if (!value?.products) return value;
   const state = structuredClone(value);
   state.customers ||= [];
+  state.customer_deposits ||= [];
   for (const item of pendingSales().filter((entry) => entry.business === business && entry.action === "customer")) {
     const localId = Number(item.localId || localCustomerId(item.requestId));
     if (state.customers.some((customer) => Number(customer.id) === localId)) continue;
@@ -145,6 +146,14 @@ export function projectOfflineState(value, business) {
       purchase_count: 0,
       offline: true,
     });
+  }
+  for (const item of pendingSales().filter((entry) => entry.business === business && entry.action === "deposit_create")) {
+    if (state.customer_deposits.some((deposit) => String(deposit.id) === String(item.requestId))) continue;
+    const data=item.data.data,customer=state.customers.find(entry=>Number(entry.id)===Number(data.customer_id)),amount=Math.round(Number(data.amount||0)*100);
+    state.customer_deposits.unshift({id:item.requestId,number:"LOCAL",customer_id:Number(data.customer_id),customer:customer?.name||"Cliente local",customer_document:customer?.document||"",created:item.created,original_amount:amount,returned_amount:0,balance:amount,received_method:data.method,product_note:data.product_note||"",description:data.description||"",status:"Pendiente",offline:true});
+  }
+  for (const item of pendingSales().filter((entry) => entry.business === business && entry.action === "deposit_return")) {
+    const deposit=state.customer_deposits.find(entry=>String(entry.id)===String(item.data.data.deposit_id));if(!deposit)continue;const amount=Math.round(Number(item.data.data.amount||0)*100);deposit.returned_amount=Number(deposit.returned_amount||0)+amount;deposit.balance=Math.max(0,Number(deposit.balance||0)-amount);deposit.status=deposit.balance?"Parcial":"Devuelto";deposit.offline=true;
   }
   for (const sale of pendingSales().filter((item) => item.business === business)) {
     for (const line of sale.data?.data?.lines || []) {
@@ -163,6 +172,8 @@ export function projectOfflineState(value, business) {
         customer.purchase_count = Number(customer.purchase_count || 0) + 1;
         customer.balance = Number(customer.balance || 0) + Math.max(0, total - paid);
       }
+      let depositUse=Math.round(Number((sale.data.data.payments||[]).find(payment=>payment.method==="Saldo a favor")?.amount||0)*100);
+      for(const deposit of state.customer_deposits.filter(item=>Number(item.customer_id)===Number(sale.data.data.customer_id)&&Number(item.balance)>0).sort((a,z)=>String(a.created).localeCompare(String(z.created)))){const applied=Math.min(depositUse,Number(deposit.balance));deposit.balance-=applied;deposit.status=deposit.balance?"Parcial":"Aplicado";depositUse-=applied;if(!depositUse)break;}
     }
   }
   return state;
@@ -173,6 +184,14 @@ function projectedHistory(value, business, path) {
   const history = structuredClone(value);
   const cache = read(CACHE, {}), state = cache[cacheKey(business, "/api/state")];
   history.cash_sessions ||= [];
+  history.customer_deposits = projectOfflineState({ products: [], customers: state?.customers || [], customer_deposits: value.customer_deposits || [] }, business).customer_deposits || [];
+  history.deposit_returns ||= [];
+  history.payment_corrections ||= [];
+  for(const item of pendingSales().filter(entry=>entry.business===business&&belongsToHistory(entry,path))){
+    const data=item.data.data;
+    if(item.action==="deposit_return")history.deposit_returns.unshift({id:item.requestId,deposit_id:data.deposit_id,deposit_number:"LOCAL",customer:"Cliente local",created:item.created,amount:Math.round(Number(data.amount||0)*100),method:data.method,reason:data.reason,offline:true});
+    if(item.action==="correct_collection_method")history.payment_corrections.unshift({id:item.requestId,collection_id:data.collection_id,created:item.created,old_method:"Pendiente",new_method:data.new_method,reason:data.reason,offline:true});
+  }
   const localOpenings = pendingSales().filter((item) => item.business === business && item.action === "open_cash" && belongsToHistory(item, path));
   for (const item of localOpenings) {
     if (history.cash_sessions.some((cash) => String(cash.id) === String(item.requestId))) continue;
@@ -302,6 +321,21 @@ function enqueueOperation(business, path, data, reason) {
   if (action === "sale") {
     validateOfflineStock(business, data);
     validateOfflineCredit(business, data);
+    const depositUse=Math.round(Number((data.data.payments||[]).find(payment=>payment.method==="Saldo a favor")?.amount||0)*100);
+    if(depositUse){const cache=read(CACHE,{}),state=projectOfflineState(cache[cacheKey(business,"/api/state")],business),available=(state?.customer_deposits||[]).filter(item=>Number(item.customer_id)===Number(data.data.customer_id)).reduce((sum,item)=>sum+Number(item.balance||0),0);if(!data.data.customer_id||depositUse>available)throw Error("El saldo a favor local del cliente no es suficiente");}
+  }
+  if (["deposit_create","deposit_return","correct_collection_method"].includes(action)) {
+    const cache=read(CACHE,{}),state=cache[cacheKey(business,"/api/state")];
+    if(!state?.cash)throw Error("Abra la caja antes de registrar esta operación sin conexión");
+    if(["deposit_return","correct_collection_method"].includes(action)&&state.user?.role!=="admin")throw Error("Solo un administrador puede realizar esta operación sin conexión");
+    if(action==="deposit_create"){
+      if(!state.customers?.some(customer=>Number(customer.id)===Number(data.data.customer_id)))throw Error("El cliente no está disponible en la copia local");
+      if(!(Number(data.data.amount)>0)||!data.data.description)throw Error("Indique un valor positivo y la descripción del depósito");
+    }
+    if(action==="deposit_return"){
+      const projected=projectOfflineState(state,business),deposit=projected.customer_deposits?.find(item=>String(item.id)===String(data.data.deposit_id)),amount=Math.round(Number(data.data.amount||0)*100);
+      if(!deposit||amount<=0||amount>Number(deposit.balance||0))throw Error("La devolución supera el saldo local disponible");
+    }
   }
   let localId = null;
   if (action === "customer") {
@@ -355,7 +389,7 @@ function enqueueOperation(business, path, data, reason) {
   queue.push({ business, path, data, action, requestId, localId, created, localDay: colombiaDay(created), error: reason });
   persistQueue(queue);
   window.dispatchEvent(new Event("pos-queue-change"));
-  return { offline: true, id: localId || requestId, change: 0 };
+  return { offline: true, id: localId || requestId, change: 0, receipt: action === "deposit_create" ? "deposit" : action === "deposit_return" ? "deposit_return" : undefined };
 }
 
 async function request(business, path, data) {
@@ -481,7 +515,7 @@ export async function syncPendingSales() {
         const localId = Number(item.localId || localCustomerId(item.requestId));
         const remoteId = Number(result.id);
         for (const pending of queue.slice(index + 1)) {
-          if (pending.business === item.business && pending.action === "sale" && Number(pending.data?.data?.customer_id) === localId)
+          if (pending.business === item.business && ["sale","deposit_create"].includes(pending.action) && Number(pending.data?.data?.customer_id) === localId)
             pending.data.data.customer_id = remoteId;
         }
         const cache = read(CACHE, {});

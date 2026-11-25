@@ -6,6 +6,7 @@ import { passwordCheck } from "../cloudflare/store.mjs";
 import { receiptPlainText } from "../cloudflare/read.mjs";
 import { statusPlan } from "../cloudflare/logistics.mjs";
 import { buildInvoicePdfDocument } from "../cloudflare/invoice.mjs";
+import { buildQuotePdfDocument } from "../cloudflare/quote.mjs";
 
 test("el catálogo pagina productos y agrega lotes solo para la página solicitada", () => {
   const source = fs.readFileSync(new URL("../cloudflare/read.mjs", import.meta.url), "utf8");
@@ -13,6 +14,13 @@ test("el catálogo pagina productos y agrega lotes solo para la página solicita
   assert.match(source, /LIMIT \?\) SELECT \$\{productFields\}/);
   assert.match(source, /LEFT JOIN lots l ON l\.product_id=p\.id/);
   assert.doesNotMatch(source, /SELECT SUM\(qty\) FROM lots WHERE product_id=p\.id/);
+});
+
+test("la sincronización incremental respeta el máximo de parámetros de D1", () => {
+  const source = fs.readFileSync(new URL("../cloudflare/read.mjs", import.meta.url), "utf8");
+  assert.match(source, /const catalogPageLimit=90/);
+  assert.match(source, /Math\.min\(catalogPageLimit,Number\(limit\)/);
+  assert.match(source, /\[today\(\),b,\.\.\.ids\]/);
 });
 
 test("el Worker identifica claramente el limite diario de D1", () => {
@@ -97,7 +105,7 @@ test("status solicita configuracion cuando D1 no tiene usuarios", async () => {
   const { env } = environment();
   const response = await worker.fetch(new Request("https://comercio.example/api/status"), env);
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { setup: true, cloud: true, version: "3.5.0" });
+  assert.deepEqual(await response.json(), { setup: true, cloud: true, version: "3.6.0" });
 });
 
 test("el primer administrador se crea solamente con un PIN de cuatro numeros", async () => {
@@ -212,14 +220,14 @@ test("el punto de venta abre un buscador de cliente para fiados", () => {
   assert.match(pointOfSale, /customer\.document/);
 });
 
-test("ferretería usa buscador, filas de productos y total lateral", () => {
+test("ferretería usa buscador y carrito lateral igual al mini market", () => {
   const pointOfSale = fs.readFileSync(new URL("../src/pages/PointOfSale.jsx", import.meta.url), "utf8");
   const styles = fs.readFileSync(new URL("../public/style.css", import.meta.url), "utf8");
   assert.match(pointOfSale, /business === 2 && !vegetables/);
   assert.match(pointOfSale, /hardware-products-table/);
-  assert.match(pointOfSale, /hardware-cart-table/);
-  assert.match(pointOfSale, /Productos agregados/);
-  assert.match(pointOfSale, /hardware-grand-total/);
+  assert.match(pointOfSale, /ticket hardware-sale-total/);
+  assert.match(pointOfSale, /className="cart-lines"/);
+  assert.match(pointOfSale, /className="ticket-summary"/);
   assert.match(styles, /\.hardware-pos-layout\{display:grid/);
   assert.match(styles, /\.hardware-table\{width:100%;border-collapse:collapse/);
   assert.match(styles, /\.hardware-sale-total\{position:sticky/);
@@ -290,6 +298,61 @@ test("la factura PDF de Cloudflare usa papel carta y contiene el detalle", () =>
   assert.match(source, /Nequi/);
 });
 
+test("Cloudflare atiende la descarga de cotizaciones y genera un PDF carta con logo", () => {
+  const workerSource = fs.readFileSync(new URL("../cloudflare/worker.mjs", import.meta.url), "utf8");
+  assert.match(workerSource, /\['\/receipt','\/receipt\.txt','\/quote\.pdf'/);
+  assert.match(workerSource, /path==='\/quote\.pdf'/);
+  assert.match(workerSource, /Content-Type':'application\/pdf'/);
+  const logo = fs.readFileSync(new URL("../public/ferremontanitas-logo.jpg", import.meta.url));
+  assert.equal(logo[0], 0xff);
+  assert.equal(logo[1], 0xd8);
+  const transparentLogo = fs.readFileSync(new URL("../public/ferremontanitas-logo.png", import.meta.url));
+  assert.deepEqual([...transparentLogo.subarray(1, 4)], [0x50, 0x4e, 0x47]);
+  assert.equal(transparentLogo[25], 6, "el logo PNG debe conservar canal alfa RGBA");
+  const pdf = buildQuotePdfDocument(
+    { name: "FERREMONTAÑITAS", nit: "900123", address: "Calle 1", phone: "3001234567", email: "ventas@example.com" },
+    {
+      id: 1,
+      code: "COT-000001",
+      created: "2026-11-16T10:00:00-05:00",
+      valid_until: "2026-11-30",
+      operator: "Admin",
+      total: 1750000,
+      note: "Precios válidos durante la vigencia indicada.",
+      customer: { name: "Cliente de prueba", document: "123", phone: "3000000000" },
+      lines: [
+        { name: "Taladro profesional", description: "500 W", sku: "TAL-1", unit: "und", qty: 1, price: 1250000, total: 1250000 },
+        { name: "Tornillo galvanizado", description: "", sku: "TOR-1", unit: "und", qty: 10, price: 50000, total: 500000 },
+      ],
+    },
+    logo,
+  );
+  const source = Buffer.from(pdf).toString("latin1");
+  assert.match(source, /^%PDF-1\.4/);
+  assert.match(source, /\/MediaBox \[0 0 612 792\]/);
+  assert.match(source, /\/Subtype \/Image/);
+  assert.match(source, /COTIZACIÓN COMERCIAL/);
+  assert.match(source, /Taladro profesional/);
+  assert.match(source, /Tornillo galvanizado/);
+  const totalPosition = source.match(/340 (\d+) Td \(TOTAL COTIZACIÓN\)/);
+  assert.equal(Number(totalPosition?.[1]), 392, "el total debe quedar separado de filas compactas");
+});
+
+test("las cotizaciones pendientes se pueden eliminar con trazabilidad", () => {
+  const store = fs.readFileSync(new URL("../cloudflare/store.mjs", import.meta.url), "utf8");
+  const app = fs.readFileSync(new URL("../src/App.jsx", import.meta.url), "utf8");
+  const pages = fs.readFileSync(new URL("../src/pages/AdminPages.jsx", import.meta.url), "utf8");
+  const form = fs.readFileSync(new URL("../src/components/OperationForm.jsx", import.meta.url), "utf8");
+  assert.match(store, /action==='delete_quote'/);
+  assert.match(store, /No se puede eliminar una cotización convertida en venta/);
+  assert.match(store, /DELETE FROM quotes WHERE id=\? AND business_id=\?/);
+  assert.match(app, /form\("delete_quote", id\)/);
+  assert.match(app, /payload\.quote_id = id/);
+  assert.match(pages, /onAction\("delete_quote", q\.id\)/);
+  assert.match(form, /case "delete_quote"/);
+  assert.match(form, /Motivo de eliminación/);
+});
+
 test("el Service Worker nunca reutiliza comprobantes de otro despacho", () => {
   const worker = fs.readFileSync(new URL("../public/sw.js", import.meta.url), "utf8");
   assert.match(worker, /"\/dispatch"/);
@@ -318,7 +381,7 @@ test("el POS soporta lectura rápida, F8, cobro compacto y libera la venta antes
   assert.match(pos, /\{ scanned, product \}/);
   assert.match(pos, /event\.key === "F8"/);
   assert.match(pos, /scrollIntoView/);
-  assert.match(app, /if \(index == null && !productNeedsWeight\(p\)\)/);
+  assert.match(app, /if \(index == null && !productNeedsWeight\(p\) && p\.price > 0\)/);
   assert.match(app, /automaticProductQuantity\(p\)/);
   assert.match(app, /close\(\);\s*refresh\(\)\.catch/);
   assert.match(app, /printing\.then/);
@@ -515,6 +578,14 @@ test("Cloudflare expone el recibo de texto que necesita la impresora POS", () =>
     const printable = line.replace(/^\[\[[A-Z_]+\]\]/, "");
     assert.ok(printable.length <= 38, `la línea excede el ancho POS: ${printable}`);
   }
+});
+
+test("el recibo de depósito conserva valor, medio y saldo en texto POS", () => {
+  const html = '<style>body{width:72mm}</style><header><h1>TIENDA</h1><p>900<br>Dirección<br>313</p><h2>Recibo de depósito de cliente</h2><b>DEP-000001</b></header><p>2026-11-17T15:00:00Z<br>Atendió: Ana</p><p>Cliente: Cliente Uno<br>Documento: 123</p><h2>Depósito $ 50.000</h2><p>Medio de pago<strong>Nequi</strong></p><p>Descripción<br>Compra futura</p><p>Saldo disponible<strong>$ 35.000</strong></p>';
+  const text = receiptPlainText(html);
+  assert.match(text, /DEPÓSITO\s+\$ 50\.000/);
+  assert.match(text, /Medio\s+Nequi/);
+  assert.match(text, /Saldo disponible\s+\$ 35\.000/);
 });
 
 test("el recibo cloud de cierre conserva signos y trazabilidad de la salida", () => {

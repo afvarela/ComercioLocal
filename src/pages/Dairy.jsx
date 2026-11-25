@@ -19,7 +19,7 @@ export default function Dairy({business}){
 }
 function DairyForm({form,summary,onClose,onSave}){
  let title,body;
- if(form.type==="price"){title=`Precio de ${form.item.name}`;body=<><input type="hidden" name="product_id" value={form.item.id}/><Field name="price" label={`Precio por ${form.item.unit}`} type="number" min="0.01" step="0.01" defaultValue={(form.item.price/100).toFixed(2)} required/></>}
+ if(form.type==="price"){title=`Precio de ${form.item.name}`;body=<><input type="hidden" name="product_id" value={form.item.id}/><Field name="price" label={`Precio por ${form.item.unit}`} type="number" min="1" step="1" defaultValue={Math.round(form.item.price/100)} required/></>}
  else if(form.type==="return"){title="Registrar devolución";body=<><input type="hidden" name="line_id" value={form.item.id}/><Notice info>Disponible: {(form.item.qty-form.item.returned_qty)/1000} {form.item.unit}</Notice><Field name="qty" label="Cantidad devuelta" type="number" min="0.001" step="0.001" required/><Field name="reason" label="Motivo" required/></>}
  else if(form.type==="close"){title="Cuadre diario de lácteos";body=<><Field name="day" label="Día" type="date" defaultValue={localDate()} required/><Notice info>Recaudo esperado del rango visible: {cop(summary.total)}</Notice><Field name="counted" label="Dinero realmente recibido" type="number" min="0" step="0.01" required/></>}
  else {title="Reabrir día cerrado";body=<><input type="hidden" name="day" value={form.item.day}/><Notice>Esta acción vuelve a permitir ajustes sobre el día {form.item.day}.</Notice><Field name="reason" label="Motivo de reapertura" required/></>}

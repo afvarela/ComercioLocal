@@ -50,7 +50,7 @@ export function MoneyField({ name, label, ...props }) {
       label={label}
       type="number"
       min="0"
-      step="0.01"
+      step="1"
       required
       {...props}
     />

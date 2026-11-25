@@ -1,0 +1,41 @@
+IMPORTACION DE ARTICULOS DE FERRETERIA
+======================================
+
+1. Nombre obligatorio del archivo:
+   INVENTARIO FERRETERIA.xlsx
+
+2. Copie el archivo dentro de esta misma carpeta: importaciones
+
+3. La hoja puede llamarse Productos. Si no existe, se usa la primera hoja.
+
+4. Las primeras cinco columnas deben estar exactamente en este orden:
+   Nombre del Producto | UM | Precio de venta | Costo | inventario
+
+5. Valores vacios:
+   Precio de venta, Costo e inventario vacios se importan como cero.
+
+6. Unidades reconocidas:
+   UND, UN, UNIDAD: unidades.
+   M, MT, METRO: metros.
+   KG, KILO: kilogramos.
+   LB, LIBRA: libras.
+   G, GRAMO: gramos.
+
+7. Para importar en la aplicacion publicada en Cloudflare, ejecute:
+   IMPORTAR-INVENTARIO-FERRETERIA-CLOUD.cmd
+
+8. Para importar solamente en la base local, ejecute:
+   IMPORTAR-INVENTARIO-FERRETERIA-LOCAL.cmd
+
+REGLAS IMPORTANTES
+------------------
+
+- Este importador usa exclusivamente Ferreteria (business_id = 2).
+- No modifica productos ni inventario del mini market (business_id = 1).
+- Si el producto ya existe con el mismo nombre y unidad, actualiza su precio.
+- El costo se calcula con la nueva entrada de inventario. Si el producto no tiene existencia, toma el costo del Excel.
+- La cantidad de inventario crea una entrada y se suma a la existencia actual.
+- Una fila identica ya importada no vuelve a sumar la existencia.
+- Para actualizar solo el precio sin sumar inventario, escriba 0 en inventario.
+- Si un producto aparece repetido con el mismo nombre y unidad, se crea una sola vez y se suman sus cantidades.
+- En filas repetidas se utiliza el ultimo precio y costo no vacios.

@@ -26,6 +26,14 @@ class FinanceTests(unittest.TestCase):
         invoice=finance_state(self.store,self.user,1)['invoices'][0]; self.assertEqual(invoice['status'],'paid')
         with self.assertRaises(ValueError): self.cmd('invoice_pay',{'invoice_id':inv,'account_id':103,'amount':1,'date':today()})
 
+    def test_bank_totalizes_registered_invoices_and_other_outflows_without_transfers(self):
+        self.cmd('invoice_create',{'invoice_date':today(),'description':'Factura pendiente','total':1000,'payments':[]})
+        with self.store.connect() as db:
+            db.execute("INSERT INTO finance_movements(business_id,account_id,created,effective_date,kind,concept,source_type,direction,amount,balance_after,user_id,request_id) VALUES(1,101,?,?,?,?,?,-1,25000,0,?,?)",(today(),today(),'Pago de nómina','Nómina prueba','payroll',self.user['id'],uuid.uuid4().hex))
+            db.execute("INSERT INTO finance_movements(business_id,account_id,created,effective_date,kind,concept,source_type,direction,amount,balance_after,user_id,request_id) VALUES(1,101,?,?,?,?,?,-1,50000,0,?,?)",(today(),today(),'Transferencia enviada','Movimiento interno','transfer',self.user['id'],uuid.uuid4().hex))
+        bank=finance_state(self.store,self.user,1)['bank']
+        self.assertEqual((bank['invoice_expenses'],bank['other_outflows'],bank['expenses']),(100000,25000,125000))
+
     def test_invoice_payment_does_not_require_account_balance(self):
         before=next(x for x in finance_state(self.store,self.user,1)['accounts'] if x['name']=='Nequi')['balance']
         inv=self.cmd('invoice_create',{'invoice_date':today(),'description':'Factura independiente','total':2500000,'payments':[{'account_id':102,'amount':2500000}]})['id']
@@ -41,14 +49,19 @@ class FinanceTests(unittest.TestCase):
         with self.store.connect() as db:
             cash=db.execute("INSERT INTO cash_sessions(business_id,user_id,opened,opening,closed,counted,expected,note,closed_by) VALUES(1,?,?,?,?,?,?,?,?)",(self.user['id'],'2026-11-05T08:00:00-05:00',0,'2026-11-05T20:00:00-05:00',100000,100000,'',self.user['id'])).lastrowid
             sale=db.execute("INSERT INTO sales(business_id,number,user_id,cash_id,created,total,cost,debt,request_id) VALUES(1,1,?,?,?,600000,0,0,?)",(self.user['id'],cash,'2026-11-05T10:00:00-05:00',uuid.uuid4().hex)).lastrowid
-            values=[('Efectivo',120000,'Venta'),('Efectivo',-20000,'Devolución'),('Nequi',200000,'Venta'),('Bancolombia',300000,'Venta'),('Nequi',50000,'Abono')]
+            values=[('Efectivo',120000,'Venta'),('Efectivo',-20000,'Devolución'),('Nequi',200000,'Venta'),('Bancolombia',300000,'Venta')]
             for method,amount,kind in values: db.execute('INSERT INTO payments(business_id,sale_id,cash_id,user_id,created,method,amount,kind) VALUES(1,?,?,?,?,?,?,?)',(sale,cash,self.user['id'],'2026-11-05T10:00:00-05:00',method,amount,kind))
+        legacy=finance_state(self.store,self.user,1)
+        with self.store.connect() as db:
+            customer=db.execute("INSERT INTO customers(business_id,name) VALUES(1,'Cliente histórico')").lastrowid
+            db.execute("INSERT INTO collections(business_id,customer_id,cash_id,user_id,created,amount,method,reference,request_id) VALUES(1,?,?,?,?,?,'Nequi','',?)",(customer,cash,self.user['id'],'2026-11-05T18:00:00-05:00',50000,uuid.uuid4().hex))
         first=finance_state(self.store,self.user,1); second=finance_state(self.store,self.user,1)
         balances={x['name']:x['balance'] for x in second['accounts']}
-        self.assertEqual((balances['Efectivo']-before['Efectivo'],balances['Nequi']-before['Nequi'],balances['Bancolombia']-before['Bancolombia']),(100000,200000,300000))
+        self.assertEqual(legacy['bank_closures'][0]['nequi'],200000)
+        self.assertEqual((balances['Efectivo']-before['Efectivo'],balances['Nequi']-before['Nequi'],balances['Bancolombia']-before['Bancolombia']),(100000,250000,300000))
         self.assertEqual(len(second['bank_closures']),1)
-        self.assertEqual((second['bank_closures'][0]['efectivo'],second['bank_closures'][0]['nequi'],second['bank_closures'][0]['bancolombia'],second['bank_closures'][0]['total']),(100000,200000,300000,600000))
-        self.assertEqual((second['bank']['Efectivo']['balance'],second['bank']['Nequi']['balance'],second['bank']['Bancolombia']['balance'],second['bank']['total']),(100000,200000,300000,600000))
+        self.assertEqual((second['bank_closures'][0]['efectivo'],second['bank_closures'][0]['nequi'],second['bank_closures'][0]['bancolombia'],second['bank_closures'][0]['total']),(100000,250000,300000,650000))
+        self.assertEqual((second['bank']['Efectivo']['balance'],second['bank']['Nequi']['balance'],second['bank']['Bancolombia']['balance'],second['bank']['total']),(100000,250000,300000,650000))
         self.assertEqual(len([x for x in second['movements'] if x['source_type']=='cash_close']),3)
         self.assertEqual(len(first['bank_closures']),len(second['bank_closures']))
 

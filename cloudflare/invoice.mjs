@@ -1,7 +1,7 @@
 import {rows,one,Transaction,check} from './store.mjs';
 
 const escapeHtml=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
-const money=value=>'$ '+new Intl.NumberFormat('es-CO',{minimumFractionDigits:2,maximumFractionDigits:2}).format(Number(value||0)/100);
+const money=value=>'$ '+new Intl.NumberFormat('es-CO',{minimumFractionDigits:0,maximumFractionDigits:0}).format(Number(value||0)/100);
 const displayQuantity=line=>['m','litro','libra'].includes(line.unit)?Number(line.qty)/1000:Number(line.qty);
 const priceUnit=line=>line.unit==='g'?(Number(line.price_basis||1000)===500?'libra (500 g)':'kg'):line.unit;
 

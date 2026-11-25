@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api, downloadInvoicePdf, pendingSales, savedLocalSale, syncPendingSales, syncProductCatalog, projectOfflineState } from "./lib/api.js";
-import { printReceipt, printOfflineSale } from "./lib/printer.js";
+import { printReceipt, printOfflineSale, printOfflineFinancialReceipt } from "./lib/printer.js";
 import AccountStatement from "./components/AccountStatement.jsx";
 import {
   cop,
@@ -13,7 +13,8 @@ import {
   productNeedsWeight,
   automaticProductQuantity,
   unregisteredLinePayload,
-  unregisteredTypes,
+  unregisteredCartLine,
+  unregisteredTypesForBusiness,
 } from "./lib/format.js";
 import { validateInventoryQuantity } from "./lib/cartInventory.js";
 import { Button, Field, Badge } from "./components/UI.jsx";
@@ -23,6 +24,7 @@ import Dairy from "./pages/Dairy.jsx";
 import {
   Inventory,
   Customers,
+  Deposits,
   Guarantors,
   Cash,
   Sales,
@@ -43,6 +45,7 @@ const navigation = [
   ["labels", "E", "Impresión de etiquetas"],
   ["inventory", "▥", "Inventario"],
   ["customers", "♧", "Clientes y fiados"],
+  ["deposits", "◇", "Depósitos de clientes"],
   ["cash", "▣", "Caja y arqueo"],
   ["dairy", "L", "Control de lácteos"],
   ["accounting", "$", "Contabilidad y Finanzas"],
@@ -178,6 +181,7 @@ export default function App() {
     [view, setView] = useState("pos"),
     [cart, setCart] = useState([]),
     [quoteId, setQuoteId] = useState(null),
+    [quoteDraft, setQuoteDraft] = useState(null),
     [customerId, setCustomerId] = useState(""),
     [modal, setModal] = useState(null),
     [message, setMessage] = useState(null),
@@ -196,14 +200,15 @@ export default function App() {
   const admin = state?.user.role === "admin";
   useEffect(()=>localStorage.setItem("pos-parked-sales-v1",JSON.stringify(parkedSales)),[parkedSales]);
   function newSale() {
-    if(cart.length){const draft={id:uid(),business,cart,customerId,quoteId,requestId:requestId.current,created:new Date().toISOString()};setParkedSales(x=>[...x,draft]);toast(`Venta guardada en espera con ${cart.length} producto(s)`)}
+    if(cart.length){const draft={id:uid(),business,cart,customerId,quoteId,quoteDraft,requestId:requestId.current,created:new Date().toISOString()};setParkedSales(x=>[...x,draft]);toast(`Venta guardada en espera con ${cart.length} producto(s)`)}
     setCart([]);setCustomerId("");setQuoteId(null);requestId.current=uid();setView("pos");setFocusKey(x=>x+1);
+    setQuoteDraft(null);
   }
   function resumeSale(id){
     const selected=parkedSales.find(x=>x.id===id&&x.business===business);if(!selected)return;
     let next=parkedSales.filter(x=>x.id!==id);
-    if(cart.length)next.push({id:uid(),business,cart,customerId,quoteId,requestId:requestId.current,created:new Date().toISOString()});
-    setParkedSales(next);setCart(selected.cart);setCustomerId(selected.customerId||"");setQuoteId(selected.quoteId||null);requestId.current=selected.requestId||uid();setView("pos");setFocusKey(x=>x+1);toast("Venta en espera recuperada");
+    if(cart.length)next.push({id:uid(),business,cart,customerId,quoteId,quoteDraft,requestId:requestId.current,created:new Date().toISOString()});
+    setParkedSales(next);setCart(selected.cart);setCustomerId(selected.customerId||"");setQuoteId(selected.quoteId||null);setQuoteDraft(selected.quoteDraft||null);requestId.current=selected.requestId||uid();setView("pos");setFocusKey(x=>x+1);toast("Venta en espera recuperada");
   }
   function toast(text, tone = "info", duration = 6500) {
     setMessage({ text: String(text), tone });
@@ -288,9 +293,15 @@ export default function App() {
       setOnline(true);
       const result = await syncPendingSales();
       queueChanged();
-      if (result.synced) {
-        toast(`${result.synced} operación(es) pendientes sincronizadas`);
-        try { await refresh(business, start, end, { customers: true }); } catch {}
+      try {
+        const current = await refresh(business, start, end, { customers: true });
+        if (current.degraded) {
+          toast("Cloudflare está disponible, pero D1 todavía no confirmó los datos. Continuamos en modo local.", "error", 5000);
+          return;
+        }
+        if (result.synced) toast(`${result.synced} operación(es) pendientes sincronizadas`);
+      } catch (error) {
+        toast(`No se pudo confirmar la conexión con D1: ${error.message}`, "error", 5000);
       }
     };
     const disconnected = () => setOnline(false);
@@ -371,6 +382,7 @@ export default function App() {
       sessionStorage.setItem("business", String(b));
       setCustomerId("");
       setQuoteId(null);
+      setQuoteDraft(null);
       setView("pos");
       setModal(null);
     } catch (e) {
@@ -385,17 +397,22 @@ export default function App() {
     const source=dairyId?state.dairy_products.find(x=>x.id===dairyId):null;
     const p=source?{...source,id:`dairy-${source.id}`,dairy:true,dairy_product_id:source.id,sku:source.code,description:"Recaudo por cuenta de terceros",price_basis:1000,available:Infinity}:options.product || state.products.find((x) => x.id === id);
     if (!p) return;
-    if (p.price <= 0) {
+    const hardware = business === 2 && !p.dairy;
+    const catalogPrice = Number(state.products.find((item) => item.id === p.id)?.price ?? p.price ?? 0);
+    const editablePrice = hardware && (Boolean(p.manualPrice) || catalogPrice <= 0);
+    if (p.price <= 0 && !hardware) {
       toast(p.dairy?"Un usuario autorizado debe configurar el precio en Control de lácteos":"Asigna un precio a este producto en Inventario antes de venderlo");
       return;
     }
-    if (index == null && !productNeedsWeight(p)) {
+    if (index == null && !productNeedsWeight(p) && p.price > 0) {
       const amount = automaticProductQuantity(p);
-      const validation = validateInventoryQuantity(p, cart, amount);
-      if (!validation.ok) {
-        rejectInventory(p, validation);
-        after?.();
-        return;
+      if (!hardware) {
+        const validation = validateInventoryQuantity(p, cart, amount);
+        if (!validation.ok) {
+          rejectInventory(p, validation);
+          after?.();
+          return;
+        }
       }
       setCart((current) => {
         const next = current.map((x) => ({ ...x }));
@@ -412,7 +429,7 @@ export default function App() {
       toast("El producto ya no está disponible en la venta. Vuelve a seleccionarlo.", "error", 4000);
       return;
     }
-    if (!p.dairy && Number(p.available ?? 0) <= 0) {
+    if (!hardware && !p.dairy && Number(p.available ?? 0) <= 0) {
       rejectInventory(p, { available: Number(p.available ?? 0) });
       after?.();
       return;
@@ -427,6 +444,7 @@ export default function App() {
             ? ""
             : 1
           : qty(cart[index]?.qty || 0, p.unit),
+      allowPrice: editablePrice,
     });
   }
   async function saveForm(d) {
@@ -439,15 +457,19 @@ export default function App() {
         q = Math.round(raw);
       if (q <= 0 || Math.abs(raw - q) > 0.000001)
         throw Error("Cantidad inválida");
-      const validation = validateInventoryQuantity(p, cart, q, modal.index);
-      if (!validation.ok) throw Error(rejectInventory(p, validation));
+      const linePrice = business === 2 && modal.allowPrice ? Math.round(Number(d.price) * 100) : Number(p.price || 0);
+      if (business === 2 && modal.allowPrice && (!Number.isFinite(linePrice) || linePrice <= 0)) throw Error("Indica el precio para la cotización o factura");
+      if (business !== 2) {
+        const validation = validateInventoryQuantity(p, cart, q, modal.index);
+        if (!validation.ok) throw Error(rejectInventory(p, validation));
+      }
       setCart((current) => {
         const next = current.map((x) => ({ ...x }));
-        if (modal.index != null) next[modal.index].qty = q;
+        if (modal.index != null) Object.assign(next[modal.index], { qty: q, price: linePrice, manualPrice: modal.allowPrice });
         else {
           const l = next.find((l) => l.id === p.id);
-          if (l) l.qty += q;
-          else next.push({ ...p, qty: q });
+          if (l) Object.assign(l, { qty: l.qty + q, price: linePrice, manualPrice: modal.allowPrice });
+          else next.push({ ...p, qty: q, price: linePrice, manualPrice: modal.allowPrice });
         }
         return next;
       });
@@ -459,17 +481,20 @@ export default function App() {
     if (type === "clear_cart") {
       setCart([]);
       setQuoteId(null);
+      setQuoteDraft(null);
       requestId.current = uid();
       close();
       return;
     }
     if (type === "unregistered_product") {
-      const options=(state.unregistered_options || []).filter(option=>option.active), selected=options.find(option=>option.id===Number(d.option_id));
-      const q=Number(d.qty), price=Math.round(Number(d.price)*100), total=q*price, description=selected?.name || String(d.option_id||"OTROS").trim().toUpperCase(), note=String(d.note||"").trim();
+      const options=(state.unregistered_options || []).filter(option=>option.active&&Number(option.business_id)===business), selected=options.find(option=>option.id===Number(d.option_id));
+      const q=Number(d.qty), price=Math.round(Number(d.price)*100), typeName=selected?.name || String(d.option_id||"OTROS").trim().toUpperCase(), isOther=typeName.trim().toUpperCase()==="OTROS", customDescription=String(d.description||"").trim(), note=String(d.note||"").trim();
       if(!Number.isInteger(q)||q<1||price<1) throw Error("Revise la cantidad y el precio");
       if(options.length&&!selected) throw Error("Seleccione un tipo de producto válido");
-      if(!options.length&&!unregisteredTypes.includes(description)) throw Error("Seleccione un tipo de producto válido");
-      setCart(c=>[...c,{id:`extra-${uid()}`,unregistered:true,option_id:selected?.id||null,name:description,note,qty:q,unit:"und",price,originalPrice:price,discount:0,total,price_basis:1,description:note||"Producto no registrado · no afecta inventario"}]);
+      if(!options.length&&!unregisteredTypesForBusiness(business).includes(typeName)) throw Error("Seleccione un tipo de producto válido");
+      if(isOther&&!customDescription) throw Error("Escribe la descripción del producto OTROS");
+      const line=unregisteredCartLine({id:modal.line?.id||`extra-${uid()}`,typeName,customDescription:isOther?customDescription:"",optionId:selected?.id||null,note,qty:q,price});
+      setCart(c=>modal.index==null?[...c,line]:c.map((item,index)=>index===modal.index?line:item));
       requestId.current=uid(); close(); return;
     }
     let payload = { ...d };
@@ -506,21 +531,26 @@ export default function App() {
         request_id: modal.requestId,
       };
     }
+    if (type === "correct_collection_method") payload = { collection_id: id, new_method: d.new_method, reason: d.reason, request_id: modal.requestId };
+    if (type === "deposit_create") payload = { ...d, customer_id: Number(d.customer_id), amount: Number(d.amount), request_id: modal.requestId };
+    if (type === "deposit_return") payload = { ...d, deposit_id: id, amount: Number(d.amount), request_id: modal.requestId };
     if (type === "cash_nequi_review") payload = { ...d, amount: d.decision === "adjust" ? Number(d.amount || 0) : 0, reason: d.decision === "adjust" ? d.reason : "", request_id: modal.requestId };
     if (type === "waste") payload.lot_id = id;
     if (type === "repay" || type === "email" || type === "void_sale")
       payload.sale_id = id;
     if (type === "quote_email") payload.quote_id = id;
+    if (type === "delete_quote") payload.quote_id = id;
     if (type === "void_purchase") payload.purchase_id = id;
     if (type === "purchase_return") payload.purchase_line_id = id;
     if (type === "sale_return") payload.sale_id = id;
-    if (["repay", "customer_payment", "cash_nequi_review", "initial_stock", "receive", "waste", "void_purchase", "purchase_return", "manual_purchase_return", "sale_return"].includes(type))
+    if (["repay", "customer_payment", "correct_collection_method", "deposit_create", "deposit_return", "cash_nequi_review", "initial_stock", "receive", "waste", "void_purchase", "purchase_return", "manual_purchase_return", "sale_return"].includes(type))
       payload.request_id = modal.requestId;
     if (type === "quote")
       payload = {
         ...d,
+        quote_id: id || null,
         customer_id: Number(customerId) || null,
-        lines: cart.filter(l=>!l.unregistered).map((l) => ({ product_id: l.id, qty: qty(l.qty, l.unit) })),
+        lines: cart.filter(l=>!l.unregistered).map((l) => ({ product_id: l.id, qty: qty(l.qty, l.unit), ...(business===2?{price:l.price/100}:{}) })),
         unregistered_lines: cart.filter(l=>l.unregistered).map(unregisteredLinePayload),
       };
     if (type === "user") {
@@ -529,6 +559,13 @@ export default function App() {
       payload.active = id ? Boolean(d.active) : true;
     }
     const result = await command(type, payload);
+    if (result.offline && ["deposit_create","deposit_return"].includes(type)) {
+      const deposit=(state.customer_deposits||[]).find(item=>String(item.id)===String(id));
+      const customer=state.customers.find(item=>Number(item.id)===Number(payload.customer_id))?.name||deposit?.customer;
+      close();await refresh().catch(()=>{});
+      try { await printOfflineFinancialReceipt({businessName:state.businesses.find(item=>item.id===business)?.name||"COMERCIO LOCAL",kind:type,requestId:modal.requestId,customer,amount:payload.amount,method:payload.method,description:payload.description||payload.reason});toast("Operación local guardada y recibo enviado a la impresora"); }
+      catch(error){toast(`Operación local guardada. No se pudo imprimir: ${error.message}`,"error",5000);}return;
+    }
     if (type === "cash_nequi_review") {
       close();
       await refresh();
@@ -561,6 +598,7 @@ export default function App() {
     if (type === "quote") {
       setCart([]);
       setQuoteId(null);
+      setQuoteDraft(null);
       setCustomerId("");
       requestId.current = uid();
     }
@@ -585,6 +623,8 @@ export default function App() {
           ? "Caja abierta sin internet. Ya puedes facturar; se sincronizará al recuperar la conexión."
           : type === "email"
           ? "Recibo agregado a la cola de correo"
+          : type === "delete_quote"
+          ? "Cotización eliminada"
           : "Datos guardados",
       );
     }
@@ -614,6 +654,7 @@ export default function App() {
     const r = await command("sale", payload);
     setCart([]);
     setQuoteId(null);
+    setQuoteDraft(null);
     setCustomerId("");
     requestId.current = uid();
     close();
@@ -723,6 +764,12 @@ export default function App() {
         case "unregistered_product":
           form("unregistered_product");
           break;
+        case "edit_unregistered_product": {
+          const line=cart[Number(id)],option=(state.unregistered_options||[]).find(item=>Number(item.id)===Number(line?.option_id)),typeName=String(line?.unregisteredType||option?.name||"").trim().toUpperCase();
+          if(!line?.unregistered||typeName!=="OTROS") throw Error("Solo los productos no registrados de tipo OTROS permiten editar descripción y precio");
+          form("unregistered_product",null,{line,index:Number(id)});
+          break;
+        }
         case "edit_product":
           form("product", id);
           break;
@@ -734,6 +781,15 @@ export default function App() {
           break;
         case "new_customer":
           form("customer");
+          break;
+        case "deposit_create":
+          form("deposit_create");
+          break;
+        case "deposit_return":
+          form("deposit_return", id);
+          break;
+        case "correct_collection_method":
+          form("correct_collection_method", id);
           break;
         case "edit_customer":
           form("customer", id);
@@ -787,15 +843,20 @@ export default function App() {
             toast("Agrega productos antes de guardar la cotización");
             return;
           }
-          form("quote", null, { total: cartTotal(cart) });
+          form("quote", quoteId, { total: cartTotal(cart), quote: quoteDraft });
           break;
         case "new_quote":
+          setQuoteId(null);
+          setQuoteDraft({ mode: "new", valid_until: localDate(15), note: "" });
+          setCustomerId("");
           setView("pos");
           break;
         case "clear_cart":
           if (cart.length) form("clear_cart");
           break;
+        case "edit_quote":
         case "convert_quote": {
+          const editing = a === "edit_quote";
           if (cart.length) {
             toast(
               "Guarda o vacía la venta actual antes de cargar la cotización",
@@ -804,22 +865,26 @@ export default function App() {
           }
           const q = await api(business, "/api/quote?id=" + id);
           const lines = q.lines.map((l) => {
-            if(l.unregistered) return {id:`extra-${uid()}`,unregistered:true,option_id:l.option_id||null,name:l.name||l.description||"OTROS",note:l.note||"",qty:l.qty,unit:"und",price:l.price,originalPrice:l.price,discount:0,total:l.total,price_basis:1,description:l.note||"Producto no registrado · no afecta inventario"};
+            if(l.unregistered){const option=(state.unregistered_options||[]).find(item=>Number(item.id)===Number(l.option_id)),typeName=option?.name||l.unregisteredType||"OTROS",rawName=l.name||l.description||"OTROS",cleanName=l.note&&rawName.endsWith(` · ${l.note}`)?rawName.slice(0,-(` · ${l.note}`).length):rawName;return {id:`extra-${uid()}`,unregistered:true,unregisteredType:typeName,customDescription:String(typeName).toUpperCase()==="OTROS"?cleanName:"",option_id:l.option_id||null,name:cleanName,note:l.note||"",qty:l.qty,unit:"und",price:l.price,originalPrice:l.price,discount:0,total:l.total,price_basis:1,description:l.note||"Producto no registrado · no afecta inventario"};}
             const p = state.products.find((p) => p.id === l.product_id);
             if (!p)
               throw Error("La cotización contiene un producto no disponible");
-            return { ...p, qty: l.qty };
+            return { ...p, qty: l.qty, price: l.price, manualPrice: Number(p.price || 0) <= 0 };
           });
           setCart(lines);
           setQuoteId(id);
+          setQuoteDraft({ id, mode: editing ? "edit" : "convert", valid_until: q.valid_until, note: q.note || "" });
           setCustomerId(q.customer_id || "");
           requestId.current = uid();
           setView("pos");
-          toast(
-            "Cotización cargada con precios actuales. Revisa el total antes de cobrar.",
-          );
+          toast(editing
+            ? "Cotización cargada para editar. Guarda los cambios desde el punto de venta."
+            : "Cotización cargada con los precios cotizados. Las existencias se validarán al facturar.");
           break;
         }
+        case "delete_quote":
+          form("delete_quote", id);
+          break;
         case "send_emails": {
           toast("Procesando cola de correo…");
           const r = await api(business, "/api/send-emails", {});
@@ -951,6 +1016,7 @@ export default function App() {
   const pages = {
     inventory: Inventory,
     customers: Customers,
+    deposits: Deposits,
     guarantors: Guarantors,
     cash: Cash,
     sales: Sales,
@@ -1025,8 +1091,16 @@ export default function App() {
                 if (!navigator.onLine) return toast("Sin conexión. Las operaciones siguen guardadas en este equipo.");
                 const result = await syncPendingSales();
                 setPending(result.pending);
-                if (result.synced) await refresh(business, start, end, { customers: true });
-                toast(result.pending ? `${result.pending} operación(es) aún pendientes` : "Sincronización al día");
+                try {
+                  const current = await refresh(business, start, end, { customers: true });
+                  if (current.degraded) {
+                    toast("D1 todavía no responde correctamente. Los datos locales permanecen protegidos.", "error", 5000);
+                    return;
+                  }
+                  toast(result.pending ? `${result.pending} operación(es) aún pendientes` : "D1 conectado · sincronización al día");
+                } catch (error) {
+                  toast(`No se pudo confirmar la conexión con D1: ${error.message}`, "error", 5000);
+                }
               }}
             >
               {state.degraded ? "Modo local · D1 en pausa" : online ? "En línea" : "Sin internet"}{pending ? ` · ${pending} pendiente(s)` : state.degraded ? "" : " · sincronizado"}
@@ -1045,6 +1119,7 @@ export default function App() {
                 {...common}
                 cart={cart}
                 quoteId={quoteId}
+                quoteMode={quoteDraft?.mode === "new" || quoteDraft?.mode === "edit"}
                 customerId={customerId}
                 setCustomerId={setCustomerId}
                 focusKey={focusKey}
@@ -1070,6 +1145,7 @@ export default function App() {
           business={business}
           cart={cart}
           customers={state.customers}
+          customerDeposits={state.customer_deposits || []}
           customerId={customerId}
           requestId={requestId.current}
           quoteId={quoteId}

@@ -122,3 +122,8 @@ export async function printOfflineSale({ businessName, requestId, cart, payments
   ];
   return call("/print", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ printer, text: lines.join("\n") }) });
 }
+export async function printOfflineFinancialReceipt({ businessName, kind, requestId, customer, amount, method, description = "" }) {
+  const printer=selectedPrinter();if(!printer)throw Error("No hay una impresora de recibos configurada en este equipo");
+  const title=kind==="deposit_return"?"DEVOLUCION DE DEPOSITO":"DEPOSITO DE CLIENTE",lines=["COMERCIO LOCAL",businessName,title,"PENDIENTE DE SINCRONIZAR",new Date().toLocaleString("es-CO"),`Referencia: ${requestId}`,"--------------------------------",`Cliente: ${customer||"—"}`,`Valor: ${cop(Math.round(Number(amount||0)*100))}`,`Medio: ${method||"—"}`,...(description?[`Detalle: ${description}`]:[]),"--------------------------------","Se sincronizara al recuperar la conexion.","","",""];
+  return call("/print",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({printer,text:lines.join("\n")})});
+}

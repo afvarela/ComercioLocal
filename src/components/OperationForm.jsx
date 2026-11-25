@@ -10,7 +10,7 @@ import {
   localDate,
   saleNumber,
   normalize,
-  unregisteredTypes,
+  unregisteredTypesForBusiness,
 } from "../lib/format.js";
 export default function OperationForm({
   config,
@@ -30,7 +30,9 @@ export default function OperationForm({
     businesses = state.businesses || [],
     product = allProducts.find((p) => p.id === id) || {},
     customer = customers.find((c) => c.id === id) || {},
-    unregisteredOption = (state.unregistered_options || []).find((option) => option.id === id) || {},
+    collection = (safeHistory.collections || []).find((item) => Number(item.id) === Number(id)) || {},
+    deposit = (state.customer_deposits || safeHistory.customer_deposits || []).find((item) => Number(item.id) === Number(id)) || {},
+    unregisteredOption = (state.unregistered_options || []).find((option) => option.id === id && Number(option.business_id) === business) || {},
     lot = lots.find((l) => l.id === id) || {},
     sale = (safeHistory.debts || []).find((s) => s.id === id) || {},
     editedUser = (safeHistory.users || []).find((x) => x.id === id) || {},
@@ -43,6 +45,12 @@ export default function OperationForm({
   const [receiveSearch, setReceiveSearch] = useState("");
   const [cashDecision, setCashDecision] = useState(config.forceAdjustment ? "adjust" : "");
   const [customerPaymentScope, setCustomerPaymentScope] = useState("all");
+  const activeUnregisteredOptions = (state.unregistered_options || []).filter(option=>option.active&&Number(option.business_id)===business);
+  const fallbackUnregisteredTypes = unregisteredTypesForBusiness(business);
+  const [selectedUnregisteredOption, setSelectedUnregisteredOption] = useState(String(config.line?.option_id || config.line?.unregisteredType || activeUnregisteredOptions[0]?.id || fallbackUnregisteredTypes[0] || ""));
+  const selectedUnregisteredType = activeUnregisteredOptions.length
+    ? activeUnregisteredOptions.find(option=>String(option.id)===selectedUnregisteredOption)?.name || ""
+    : selectedUnregisteredOption;
   const returnLines = config.sale?.lines ||
     (safeHistory.sale_lines || []).filter((line) => Number(line.sale_id) === Number(id));
   const [selectedSaleLine, setSelectedSaleLine] = useState(returnLines[0]?.id || "");
@@ -108,6 +116,7 @@ export default function OperationForm({
             {p.description || p.sku} · {cop(p.price)} por{" "}
             {base(p.unit, p.price_basis)}
           </p>
+          {config.allowPrice && <MoneyField name="price" label={`Precio para esta cotización o factura por ${base(p.unit,p.price_basis)}`} defaultValue={p.price>0?p.price/100:""} autoFocus />}
           <Field
             name="qty"
             label={
@@ -122,6 +131,7 @@ export default function OperationForm({
             min={p.unit === "m" ? 0.001 : 1}
             step={p.unit === "m" ? 0.001 : 1}
             required
+            autoFocus={!config.allowPrice}
           />
           {p.unit === "g" && (
             <div className="gram-rate">
@@ -131,7 +141,7 @@ export default function OperationForm({
             </div>
           )}
           <small>
-            Disponible: {stockLabel(p.available, p.unit)}
+            {config.allowPrice ? "La existencia se validará únicamente al confirmar la factura." : `Disponible: ${stockLabel(p.available, p.unit)}`}
             {p.unit === "g"
               ? " · Ingresa el peso obtenido en una báscula externa."
               : ""}
@@ -193,6 +203,7 @@ export default function OperationForm({
             label={`Precio final por ${base(unit, basis)}`}
             defaultValue={(product.price || 0) / 100}
           />
+          {business===2&&<small className="muted">Puede dejar el precio en $0. El sistema lo solicitará al cotizar o facturar.</small>}
           {id && (
             <MoneyField
               name="current_cost"
@@ -470,9 +481,9 @@ export default function OperationForm({
       );
       break;
     case "unregistered_product":
-      title = "Producto no registrado";
-      submit = "Agregar a la venta";
-      {const options=(state.unregistered_options || []).filter(option=>option.active);body = <><Notice info>Este ítem no descontará inventario.</Notice><Select name="option_id" label="Tipo de producto" defaultValue={options[0]?.id || ""}>{options.length?options.map((option)=><option key={option.id} value={option.id}>{option.name}</option>):unregisteredTypes.map((type)=><option key={type} value={type}>{type}</option>)}</Select><Field name="qty" label="Cantidad" type="number" min="1" step="1" defaultValue="1" required/><MoneyField name="price" label="Precio a facturar por unidad" defaultValue="0"/><Field name="note" label="Nota / detalle (opcional)" maxLength="500" placeholder="Ejemplo: color, presentación o referencia indicada por el cliente"/></>;}
+      title = config.line ? "Editar producto no registrado · OTROS" : "Producto no registrado";
+      submit = config.line ? "Guardar cambios" : "Agregar a la venta";
+      {const line=config.line||{},isOther=String(selectedUnregisteredType).trim().toUpperCase()==="OTROS";body = <><Notice info>Este ítem no descontará inventario. Los productos OTROS permiten definir y editar su descripción y precio.</Notice><Select name="option_id" label="Tipo de producto" value={selectedUnregisteredOption} onChange={(event)=>setSelectedUnregisteredOption(event.target.value)}>{activeUnregisteredOptions.length?activeUnregisteredOptions.map((option)=><option key={option.id} value={option.id}>{option.name}</option>):fallbackUnregisteredTypes.map((type)=><option key={type} value={type}>{type}</option>)}</Select>{isOther&&<Field name="description" label="Descripción del producto" defaultValue={line.customDescription||line.name||""} maxLength="200" required autoFocus/>}<Field name="qty" label="Cantidad" type="number" min="1" step="1" defaultValue={line.qty||1} required/><MoneyField name="price" label="Precio a facturar por unidad" defaultValue={Number(line.price||0)/100}/><Field name="note" label="Nota / detalle (opcional)" defaultValue={line.note||""} maxLength="500" placeholder="Ejemplo: color, presentación o referencia indicada por el cliente"/></>;}
       break;
     case "unregistered_option":
       title = id ? "Editar opción de producto no registrado" : "Nueva opción de producto no registrado";
@@ -606,9 +617,40 @@ export default function OperationForm({
         );
       }
       break;
+    case "correct_collection_method":
+      title = "Corregir medio de pago";
+      submit = "Guardar corrección";
+      body = <>
+        <Notice info>Cliente: <b>{collection.customer}</b><br/>Abono RC-{String(collection.id||0).padStart(6,"0")} · {cop(collection.amount||0)}<br/>Fecha original: {collection.created||"—"}<br/>Medio original: <b>{collection.method||"—"}</b>. La deuda y el valor del abono no cambiarán.</Notice>
+        <Select name="new_method" label="Nuevo medio de pago" required defaultValue=""> <option value="">Selecciona</option>{methods.filter(method=>method!==collection.method).map(method=><option key={method}>{method}</option>)}</Select>
+        <Field name="reason" label="Motivo de la corrección" required maxLength="1000" />
+      </>;
+      break;
+    case "deposit_create":
+      title = "Registrar depósito de cliente";
+      submit = "Guardar depósito";
+      body = <>
+        <Notice info>El depósito entra a caja por el medio seleccionado, pero no genera venta, ingreso ni movimiento de inventario.</Notice>
+        <Select name="customer_id" label="Cliente" required defaultValue=""><option value="">Selecciona un cliente</option>{customers.map(item=><option key={item.id} value={item.id}>{item.name} · {item.document||"Sin documento"}</option>)}</Select>
+        <MoneyField name="amount" label="Valor recibido" defaultValue="0" />
+        <Select name="method" label="Medio de pago">{methods.map(method=><option key={method}>{method}</option>)}</Select>
+        <Field name="product_note" label="Producto relacionado (opcional)" maxLength="500" />
+        <Field name="description" label="Descripción / compromiso" required maxLength="1000" />
+      </>;
+      break;
+    case "deposit_return":
+      title = "Devolver depósito";
+      submit = "Confirmar devolución";
+      body = <>
+        <Notice>Depósito DEP-{String(deposit.number||0).padStart(6,"0")} · {deposit.customer}<br/>Saldo disponible: <b>{cop(deposit.balance||0)}</b>. Esta operación no puede superar el saldo.</Notice>
+        <MoneyField name="amount" label="Valor a devolver" defaultValue={(deposit.balance||0)/100} max={(deposit.balance||0)/100}/>
+        <Select name="method" label="Medio de devolución">{methods.map(method=><option key={method}>{method}</option>)}</Select>
+        <Field name="reason" label="Motivo de la devolución" required maxLength="1000" />
+      </>;
+      break;
     case "quote":
-      title = "Guardar cotización";
-      submit = "Guardar cotización";
+      title = id ? `Editar cotización COT-${String(id).padStart(6, "0")}` : "Guardar cotización";
+      submit = id ? "Guardar cambios" : "Guardar cotización";
       body = (
         <>
           <p>
@@ -618,10 +660,10 @@ export default function OperationForm({
             name="valid_until"
             label="Válida hasta"
             type="date"
-            defaultValue={localDate(15)}
+            defaultValue={config.quote?.valid_until || localDate(15)}
             required
           />
-          <Field name="note" label="Condiciones / observaciones" />
+          <Field name="note" label="Condiciones / observaciones" defaultValue={config.quote?.note || ""} />
         </>
       );
       break;
@@ -739,6 +781,28 @@ export default function OperationForm({
           <p className="print-note">
             Se generará y adjuntará la cotización profesional en PDF.
           </p>
+        </>
+      );
+      break;
+    }
+    case "delete_quote": {
+      const quote = (safeHistory.quotes || []).find((q) => q.id === id);
+      title = `Eliminar cotización COT-${String(id).padStart(6, "0")}`;
+      submit = "Eliminar definitivamente";
+      body = (
+        <>
+          <Notice>
+            Se eliminará esta cotización{quote?.customer ? ` de ${quote.customer}` : ""}.
+            Esta acción no se puede deshacer y solo está disponible mientras no
+            se haya convertido en venta.
+          </Notice>
+          <Field
+            name="reason"
+            label="Motivo de eliminación"
+            placeholder="Ejemplo: el cliente no realizó la compra"
+            required
+            autoFocus
+          />
         </>
       );
       break;
