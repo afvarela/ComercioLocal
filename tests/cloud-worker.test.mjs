@@ -105,7 +105,7 @@ test("status solicita configuracion cuando D1 no tiene usuarios", async () => {
   const { env } = environment();
   const response = await worker.fetch(new Request("https://comercio.example/api/status"), env);
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { setup: true, cloud: true, version: "3.6.0" });
+  assert.deepEqual(await response.json(), { setup: true, cloud: true, version: "3.6.2" });
 });
 
 test("el primer administrador se crea solamente con un PIN de cuatro numeros", async () => {
@@ -381,7 +381,7 @@ test("el POS soporta lectura rápida, F8, cobro compacto y libera la venta antes
   assert.match(pos, /\{ scanned, product \}/);
   assert.match(pos, /event\.key === "F8"/);
   assert.match(pos, /scrollIntoView/);
-  assert.match(app, /if \(index == null && !productNeedsWeight\(p\) && p\.price > 0\)/);
+  assert.match(app, /if \(index == null && p\.track_inventory !== 0 && !productNeedsWeight\(p\) && p\.price > 0\)/);
   assert.match(app, /automaticProductQuantity\(p\)/);
   assert.match(app, /close\(\);\s*refresh\(\)\.catch/);
   assert.match(app, /printing\.then/);
@@ -554,7 +554,7 @@ test("logistica conserva tildes y eñes sin mojibake", () => {
 test("ventas conservan su columna POS segura y despachos mantienen su formato", () => {
   const server = fs.readFileSync(new URL("../server.py", import.meta.url), "utf8");
   const logistics = fs.readFileSync(new URL("../logistics.py", import.meta.url), "utf8");
-  assert.match(server, /pos_product_receipt_lines\(d\['lines'\],width\)/);
+  assert.match(server, /pos_product_receipt_lines\(receipt_lines,width\)/);
   assert.match(logistics, /product_receipt_lines\(d\['lines'\],width(?:,[^)]+)?\)/);
 });
 

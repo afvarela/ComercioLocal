@@ -1,3 +1,4 @@
+import { CardCashTotals, CardFeeReport, CardFeeSettings } from "../components/CardFees.jsx";
 import React, { useEffect, useState } from "react";
 import {
   Head,
@@ -183,14 +184,14 @@ export function Inventory({
   const near = lots.filter(
       (l) => l.expires && l.expires <= localDate(30),
     ),
-    low = state.products.filter((p) => p.available <= p.min_stock);
+    low = state.products.filter((p) => p.track_inventory !== 0 && p.available <= p.min_stock);
   const products = inventoryProducts.filter(
     (p) =>
       (statusFilter === "all" || (statusFilter === "active" ? !!p.active : !p.active)) &&
       (!categoryFilter || p.category === categoryFilter) &&
       matchesProductSearch(p, search),
   );
-  const movementTypes = [...new Set(["Venta","Compra","Inventario inicial","Merma / ajuste","Ajuste negativo","Ajuste de costo","Anulación de venta","Anulación de compra","Devolución de compra","Devolución de venta",...(history.stock_moves || []).map((movement) => movement.kind).filter(Boolean)])].sort();
+  const movementTypes = [...new Set(["Venta",...(business === 2 ? ["Despacho de venta"] : []),"Compra","Inventario inicial","Merma / ajuste","Ajuste negativo","Ajuste de costo","Anulación de venta","Anulación de compra","Devolución de compra","Devolución de venta",...(history.stock_moves || []).map((movement) => movement.kind).filter(Boolean)])].sort();
   const filteredMoves = (history.stock_moves || []).filter((movement) => {
     const needle = normalize(moveSearch);
     const matchesText = !needle || normalize(`${movement.name || ""} ${movement.sku || ""} ${movement.barcode || ""} ${movement.code || ""} ${movement.reference || ""} ${movement.operator || ""} ${movement.note || ""}`).includes(needle);
@@ -436,6 +437,7 @@ export function Inventory({
             rows={products.map((p) => [
               <>
                 {p.name}
+                {p.third_party===1&&<Badge tone="blue">Servicio de tercero</Badge>}
                 <small>
                   {p.sku}
                   {p.barcode ? " · " + p.barcode : ""}
@@ -445,10 +447,10 @@ export function Inventory({
               cop(p.price),
               cop(p.current_cost) + " / " + base(p.unit, p.price_basis),
               `${gainMargin(p.price, p.current_cost).toLocaleString("es-CO", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`,
-              <span className={p.available <= p.min_stock ? "warn-text" : ""}>
-                {stockLabel(p.available, p.unit)}
+              <span className={p.track_inventory !== 0 && p.available <= p.min_stock ? "warn-text" : ""}>
+                {p.track_inventory === 0 ? "No controla inventario" : stockLabel(p.available, p.unit)}
               </span>,
-              stockLabel(p.min_stock, p.unit),
+              p.track_inventory === 0 ? "—" : stockLabel(p.min_stock, p.unit),
               <Badge tone={p.active ? "" : "red"}>{p.active ? "Activo" : "Desactivado"}</Badge>,
               ...(admin
                 ? [
@@ -574,7 +576,7 @@ export function Customers({ state, history = {}, business, admin, onAction, star
               c.credit_limit ? cop(c.credit_limit) : <Badge>Sin límite</Badge>,
               cop(c.balance),
               admin ? (
-                <div className="actions"><Button onClick={() => onAction("edit_customer", c.id)}>Editar</Button>{c.balance>0&&<Button primary onClick={()=>onAction("customer_payment",c.id)}>Pagar saldo</Button>}<Button onClick={()=>onAction("customer_statement",c.id)}>Imprimir estado de cuenta</Button></div>
+                <div className="actions"><Button onClick={() => onAction("edit_customer", c.id)}>Editar</Button>{c.balance>0&&<Button primary onClick={()=>onAction("customer_payment",c.id)}>Pagar saldo</Button>}<Button onClick={()=>onAction("customer_statement",c.id)}>Imprimir estado de cuenta</Button>{Number(c.balance||0)<=0&&<Button className="danger" onClick={()=>onAction("delete_customer",c.id)}>Eliminar</Button>}</div>
               ) : (
                 "—"
               ),
@@ -655,6 +657,9 @@ export function Cash({ state, history, business, admin, onAction }) {
             {Number(c.nequi_total || 0) > 0 && <Button onClick={() => onAction("cash_nequi_adjustment")}>
               Ajuste de efectivo y Nequi
             </Button>}
+            {admin && !!(state.third_party_pending || []).length && <Button onClick={() => onAction("third_party_payment")}>
+              Entregar dinero a tercero
+            </Button>}
             <Button primary onClick={() => onAction("close_cash")}>
               Cerrar y arquear caja
             </Button>
@@ -665,18 +670,27 @@ export function Cash({ state, history, business, admin, onAction }) {
           </Button>
         )}
       </Head>
+      {c && <CardCashTotals business={business} cashId={c.id} />}
       {c ? (
         <Metrics
           items={[
             {
               label: "Total recibido (ventas + abonos)",
-              value: cop(c.received_total ?? ((c.collected_sales_total || 0) + (c.cash_collections || 0) + (c.nequi_collections || 0))),
-              note: `Efectivo ${cop(c.cash_income_total ?? ((c.cash_sales_net ?? c.cash_sales ?? 0) + (c.cash_collections || 0)))} · Nequi ${cop(c.nequi_income_total ?? ((c.nequi_sales_net ?? c.nequi_sales ?? 0) + (c.nequi_collections || 0)))} · Fiado pendiente aparte ${cop(c.credit_sales || 0)}`,
+              value: cop(c.received_total ?? ((c.collected_sales_total || 0) + (c.cash_collections || 0) + (c.nequi_collections || 0) + (c.card_collections || 0))),
+              note: `Efectivo ${cop(c.cash_income_total ?? ((c.cash_sales_net ?? c.cash_sales ?? 0) + (c.cash_collections || 0)))} · Nequi ${cop(c.nequi_income_total ?? ((c.nequi_sales_net ?? c.nequi_sales ?? 0) + (c.nequi_collections || 0)))} · Datáfono ${cop(c.card_income_total ?? ((c.card_sales_net ?? c.card_sales ?? 0) + (c.card_collections || 0)))} · Fiado pendiente aparte ${cop(c.credit_sales || 0)}`,
             },
+            { label: "Total facturado", value: cop(c.total_invoiced || 0), note: `Ventas propias ${cop(c.own_sales || 0)} · servicios de terceros ${cop(c.third_party_services || 0)}` },
+            { label: "Pendiente global a terceros", value: cop(c.third_party_pending || 0), note: `En esta caja: recaudado ${cop(c.third_party_collected || 0)} · entregado ${cop(c.third_party_paid || 0)}` },
+            { label: "Utilidad real", value: cop(c.real_profit || 0), note: "Solo ventas propias menos su costo; excluye servicios de terceros" },
             {
               label: "Nequi recibido en el turno",
               value: cop(c.nequi_total || 0),
               note: `Ventas netas ${cop(c.nequi_sales_net ?? c.nequi_sales ?? 0)} + abonos corregidos ${cop(c.nequi_collections_net ?? c.nequi_collections ?? 0)}${c.nequi_refunds ? ` · devoluciones ${cop(c.nequi_refunds)}` : ""}. No se cuenta como efectivo.`,
+            },
+            {
+              label: "Datáfono en el turno",
+              value: cop(c.card_income_total || 0),
+              note: `Ventas netas ${cop(c.card_sales_net || 0)} + abonos ${cop(c.card_collections_net || 0)}. Se concilia aparte y no aumenta el efectivo esperado.`,
             },
             {
               label: "Efectivo del turno (sin base)",
@@ -774,17 +788,52 @@ export function Sales({
   const [customerFilter, setCustomerFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [methodFilter, setMethodFilter] = useState("");
+  const [saleNumberFilter, setSaleNumberFilter] = useState("");
+  const [quoteNumberFilter, setQuoteNumberFilter] = useState("");
   const needle = normalize(customerFilter);
+  const documentMatches = (value, filter) => !filter.trim() || normalize(value).replaceAll(" ", "").includes(normalize(filter).replaceAll(" ", ""));
+  const returnNotes = (value) => String(value || "").split("|").filter(Boolean).map((entry) => {
+    const [id, number] = entry.split(":").map(Number);
+    return { id, number };
+  }).filter((item) => item.id && item.number);
+  const saleActions = (sale) => {
+    const options = [];
+    if (sale.offline) options.push(["print_offline_sale", "Reimprimir recibo local", sale.request_id]);
+    if (sale.synced_local || sale.local_copy) options.push(["print_offline_sale", "Reimprimir copia local", sale.request_id]);
+    if (sale.initial_delivery_id) options.push(["hardware_delivery", "Consultar entregas", sale.id]);
+    if (!sale.offline) {
+      options.push(["receipt_sale", "Ver recibo", sale.id], ["reprint_sale", "Reimprimir recibo", sale.id]);
+      if (business === 2) options.push(["invoice_sale", "Factura carta", sale.id], ["invoice_download", "Descargar PDF", sale.id], ["invoice_whatsapp", "Enviar por WhatsApp", sale.id]);
+      if (sale.status === "active") options.push(["create_dispatch", "Crear despacho", sale.id]);
+      options.push(["email", "Enviar por correo", sale.id]);
+    }
+    if (admin && sale.status === "active" && state.cash) options.push(["sale_return", business === 2 ? "Crear nota de devolución" : "Registrar devolución", sale.id]);
+    if (admin && sale.status === "active" && state.cash?.id === sale.cash_id) options.push(["void_sale", "Anular venta", sale.id]);
+    return options;
+  };
+  const applySaleAction = (event) => {
+    const option = event.currentTarget.selectedOptions[0];
+    if (!option?.value) return;
+    const [action, rawArgument] = option.value.split("|");
+    event.currentTarget.value = "";
+    onAction(action, action === "print_offline_sale" ? rawArgument : Number(rawArgument));
+  };
   const sales = (history.sales || []).filter((sale) => {
     const customerMatches = !needle || normalize(`${sale.customer || ""} ${sale.customer_document || ""}`).includes(needle);
     const statusMatches = !statusFilter || (statusFilter === "local" ? sale.offline : sale.status === statusFilter);
     const methodMatches = !methodFilter || normalize(sale.payment_methods || (sale.debt ? "Fiado" : "")).includes(normalize(methodFilter));
-    return customerMatches && statusMatches && methodMatches;
+    const saleMatches = documentMatches(sale.offline ? `LOCAL-${sale.request_id || ""}` : saleNumber(sale, business), saleNumberFilter);
+    const quoteMatches = documentMatches(sale.quote_id ? `COT-${String(sale.quote_id).padStart(6, "0")}` : "", quoteNumberFilter);
+    return customerMatches && statusMatches && methodMatches && saleMatches && quoteMatches;
   });
   const collections = history.collections || [];
   const collectionTotal = collections.reduce((sum, item) => sum + Number(item.amount || 0), 0);
   const collectionCash = collections.filter((item) => item.method === "Efectivo").reduce((sum, item) => sum + Number(item.amount || 0), 0);
   const collectionNequi = collections.filter((item) => item.method === "Nequi").reduce((sum, item) => sum + Number(item.amount || 0), 0);
+  const profitSales = sales.filter((sale) => !sale.offline && sale.status === "active");
+  const realNetSales = profitSales.reduce((sum, sale) => sum + Number(sale.total || 0) - Number(sale.third_party_total || 0) - (Number(sale.returned_total || 0) - Number(sale.returned_third_party || 0)), 0);
+  const realNetCost = profitSales.reduce((sum, sale) => sum + Number(sale.cost || 0) - Number(sale.returned_cost || 0), 0);
+  const realProfit = realNetSales - realNetCost;
   return (
     <>
       <Head
@@ -795,11 +844,15 @@ export function Sales({
       </Head>
       <div className="report-filter-bar">
         <Field name="sales_customer_filter" label="Cliente o documento" value={customerFilter} onChange={(event) => setCustomerFilter(event.target.value)} placeholder="Buscar por nombre o cédula" />
+        <Field name="sales_number_filter" label="Número de factura" value={saleNumberFilter} onChange={(event) => setSaleNumberFilter(event.target.value)} placeholder="Ej. FE-000125" />
+        <Field name="sales_quote_filter" label="Cotización origen" value={quoteNumberFilter} onChange={(event) => setQuoteNumberFilter(event.target.value)} placeholder="Ej. COT-000018" />
         <label className="field">Estado<select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}><option value="">Todos</option><option value="active">Registradas</option><option value="void">Anuladas</option><option value="local">Locales pendientes</option></select></label>
         <label className="field">Medio de pago<select value={methodFilter} onChange={(event) => setMethodFilter(event.target.value)}><option value="">Todos</option>{methods.map((method)=><option key={method}>{method}</option>)}<option>Fiado</option></select></label>
       </div>
       <Metrics items={[
-        { label: "Ventas del período", value: cop((history.sales || []).filter((sale) => sale.status !== "void").reduce((sum, sale) => sum + Number(sale.receipt_total ?? sale.total ?? 0), 0)), note: "Facturas registradas" },
+        { label: "Ventas netas del período", value: cop((history.sales || []).filter((sale) => sale.status !== "void").reduce((sum, sale) => sum + Number(sale.receipt_total ?? sale.total ?? 0) - Number(sale.returned_total || 0), 0)), note: "Facturado menos notas de devolución" },
+        ...(admin ? [{ label: "Utilidad real", value: cop(realProfit), note: `Ventas propias netas ${cop(realNetSales)} − costo ${cop(realNetCost)}. Excluye servicios de terceros.` }] : []),
+        ...(admin ? [{ label: "Servicios de terceros", value: cop(profitSales.reduce((sum,sale)=>sum+Number(sale.third_party_total||0)-Number(sale.returned_third_party||0),0)), note: "Dinero recaudado para otras personas; no es ingreso propio" }] : []),
         { label: "Abonos a fiados", value: cop(collectionTotal), note: `${collections.length} recaudo(s) recibido(s)` },
         { label: "Abonos en efectivo", value: cop(collectionCash), note: "Entran al efectivo de caja" },
         { label: "Abonos por Nequi", value: cop(collectionNequi), note: "Entran al recaudo de Nequi" },
@@ -808,10 +861,12 @@ export function Sales({
         <Table
           headers={[
             "Recibo / fecha",
+            "Cotización origen",
             "Cliente",
             "Total",
             "Medio de pago",
             "Saldo fiado",
+            "Notas de devolución",
             "Estado",
             "Acciones",
           ]}
@@ -822,56 +877,36 @@ export function Sales({
                 {dt(s.created)} · {s.operator}
               </small>
             </>,
+            s.quote_id ? <Badge tone="blue">COT-{String(s.quote_id).padStart(6, "0")}</Badge> : "—",
             s.customer || "Consumidor final",
             cop(s.receipt_total ?? s.total),
             <>{s.payment_methods || (s.debt ? "Fiado" : "-")}{!!s.cash_received && <small>Recibido: {cop(s.cash_received)} / cambio: {cop(s.change_given)}</small>}</>,
             cop(s.debt),
+            returnNotes(s.return_notes).length ? <div className="return-note-links">{returnNotes(s.return_notes).map((note) =>
+              <button type="button" className="return-note-link" title="Consultar nota de devolución" key={note.id} onClick={() => onAction("receipt_sale_return", note.id)}>
+                {business === 2 ? "ND-FE" : "ND-MM"}-{String(note.number).padStart(6, "0")}
+              </button>)}</div> : "—",
             <Badge tone={s.offline || s.synced_local ? "warn" : s.status === "void" ? "red" : ""}>
               {s.offline ? "LOCAL · pendiente" : s.synced_local ? "Sincronizada · verificando historial" : s.status === "void" ? "Anulada" : "Registrada"}
             </Badge>,
-            <div className="actions">
-              {s.offline && <Button onClick={() => onAction("print_offline_sale", s.request_id)}>
-                Reimprimir recibo local
-              </Button>}
-              {(s.synced_local || s.local_copy) && <Button onClick={() => onAction("print_offline_sale", s.request_id)}>
-                Reimprimir copia local
-              </Button>}
-              {!s.offline && <Button onClick={() => onAction("receipt_sale", s.id)}>
-                Ver recibo
-              </Button>}
-              {!s.offline && <Button onClick={() => onAction("reprint_sale", s.id)}>
-                Reimprimir recibo
-              </Button>}
-              {!s.offline && business === 2 && <Button primary onClick={() => onAction("invoice_sale", s.id)}>
-                Factura carta
-              </Button>}
-              {!s.offline && business === 2 && <Button className="invoice-download" onClick={() => onAction("invoice_download", s.id)}>
-                Descargar PDF
-              </Button>}
-              {!s.offline && business === 2 && <Button onClick={() => onAction("invoice_whatsapp", s.id)}>
-                WhatsApp
-              </Button>}
-              {!s.offline && s.status === "active" && <Button onClick={() => onAction("create_dispatch", s.id)}>Crear despacho</Button>}
-              {!s.offline && <Button onClick={() => onAction("email", s.id)}>Correo</Button>}
-              {admin &&
-                s.status === "active" &&
-                state.cash?.id === s.cash_id && (
-                  <>
-                    <Button onClick={() => onAction("sale_return", s.id)}>
-                      Registrar devolución
-                    </Button>
-                    <Button
-                      className="danger"
-                      onClick={() => onAction("void_sale", s.id)}
-                    >
-                      Anular
-                    </Button>
-                  </>
-                )}
-            </div>,
+            <select className="sale-actions-select" aria-label={`Opciones de ${saleNumber(s, business)}`} title="Ver acciones disponibles" defaultValue="" onChange={applySaleAction}>
+              <option value="" disabled>Opciones…</option>
+              {saleActions(s).map(([action, label, argument], index) => <option key={`${action}-${index}`} value={`${action}|${argument}`}>{label}</option>)}
+            </select>,
           ])}
         />
       </Panel>
+      {admin && (history.sales_returns || []).length > 0 && <Panel className="subsection" title="Notas de devolución">
+        <Table headers={["Nota / fecha", "Factura", "Cliente", "Motivo", "Medio", "Valor", "Acción"]} rows={(history.sales_returns || []).map((item) => [
+          <><b>{business === 2 ? "ND-FE" : "ND-MM"}-{String(item.number).padStart(6, "0")}</b><small>{dt(item.created)} · {item.operator}</small></>,
+          saleNumber({ number: item.sale_number }, business),
+          item.customer,
+          item.reason,
+          item.refund_method,
+          cop(item.total),
+          <Button onClick={() => onAction("receipt_sale_return", item.id)}>Ver nota</Button>,
+        ])} />
+      </Panel>}
       <Panel className="subsection" title="Abonos recibidos de fiados">
         <Table headers={["Recibo / fecha", "Cliente", "Valor abonado", "Medio", "Atendió", "Acción"]} rows={collections.map((item) => [
           <><b>RC-{String(item.id).padStart(6, "0")}</b><small>{dt(item.created)}</small></>,
@@ -914,21 +949,32 @@ export function Sales({
   );
 }
 export function Quotes({ history, onAction }) {
+  const [quoteNumberFilter, setQuoteNumberFilter] = useState("");
+  const [saleNumberFilter, setSaleNumberFilter] = useState("");
+  const matchDocument = (value, filter) => !filter.trim() || normalize(value).replaceAll(" ", "").includes(normalize(filter).replaceAll(" ", ""));
+  const quotes = (history.quotes || []).filter((quote) =>
+    matchDocument(`COT-${String(quote.id).padStart(6, "0")}`, quoteNumberFilter) &&
+    matchDocument(quote.converted_sale_number ? saleNumber({ number: quote.converted_sale_number }, 2) : "", saleNumberFilter));
   return (
     <>
       <Head
         title="Cotizaciones"
         subtitle="Prepara la propuesta y conviértela en venta."
       >
+        <Button onClick={() => onAction("delivery_report")}>Materiales pendientes</Button>
         <Button primary onClick={() => onAction("new_quote")}>
           Nueva cotización
         </Button>
       </Head>
       <Notice info>
         Arma los productos en el punto de venta y pulsa Guardar cotización. No
-        se descuenta inventario hasta confirmar la venta. Al convertir se
-        validan las existencias y se conservan los precios cotizados.
+        se descuenta inventario al cotizar. Al facturar se conservan las cantidades y precios cotizados
+        y se descuentan únicamente los materiales entregados.
       </Notice>
+      <div className="report-filter-bar">
+        <Field name="quotes_number_filter" label="Número de cotización" value={quoteNumberFilter} onChange={(event) => setQuoteNumberFilter(event.target.value)} placeholder="Ej. COT-000018" />
+        <Field name="quotes_sale_filter" label="Factura generada" value={saleNumberFilter} onChange={(event) => setSaleNumberFilter(event.target.value)} placeholder="Ej. FE-000125" />
+      </div>
       <Panel>
         <Table
           headers={[
@@ -937,9 +983,11 @@ export function Quotes({ history, onAction }) {
             "Vigencia",
             "Total",
             "Estado",
+            "Factura generada",
+            "Despacho",
             "Acciones",
           ]}
-          rows={history.quotes.map((q) => [
+          rows={quotes.map((q) => [
             <>
               COT-{String(q.id).padStart(6, "0")}
               <small>{dt(q.created)}</small>
@@ -948,13 +996,16 @@ export function Quotes({ history, onAction }) {
             q.valid_until,
             cop(q.total),
             q.converted_sale ? (
-              <Badge>Convertida</Badge>
+              <Badge>Facturada</Badge>
             ) : q.valid_until < localDate() ? (
               <Badge tone="red">Vencida</Badge>
             ) : (
               <Badge tone="blue">Pendiente</Badge>
             ),
+            q.converted_sale_number ? <Button onClick={() => onAction("receipt_sale", q.converted_sale)}>{saleNumber({ number: q.converted_sale_number }, 2)}</Button> : "—",
+            q.dispatch_status || (q.converted_sale ? "Sin registro de entrega" : "—"),
             <div className="actions">
+              {q.initial_delivery_id && <Button onClick={() => onAction("hardware_delivery", q.converted_sale)}>Entregas</Button>}
               <Button onClick={() => onAction("receipt_quote", q.id)}>
                 Ver
               </Button>
@@ -999,7 +1050,7 @@ function SalesChart({ data }) {
   const points=data.map((x,i)=>`${data.length===1?50:i*100/(data.length-1)},${92-x.sales*82/max}`).join(" ");
   return <div className="chart"><svg viewBox="0 0 100 100" preserveAspectRatio="none"><polyline points={points} fill="none" stroke="currentColor" strokeWidth="2.5" vectorEffect="non-scaling-stroke" /></svg><div className="chart-labels"><span>{data[0]?.day||"Sin ventas"}</span><span>{data.at(-1)?.day||""}</span></div></div>;
 }
-export function Reports({ history, business, start, end, onDates }) {
+export function Reports({ history, business, start, end, onDates, onAction }) {
   const [report,setReport]=useState(null), [tab,setTab]=useState("resumen"), [error,setError]=useState("");
   const [clientFilter,setClientFilter]=useState(""),[productFilter,setProductFilter]=useState(""),[categoryFilter,setCategoryFilter]=useState(""),[paymentFilter,setPaymentFilter]=useState("");
   useEffect(()=>{let active=true;setReport(null);setError("");api(business,`/api/analytics?start=${start}&end=${end}`).then(x=>active&&setReport(x)).catch(e=>active&&setError(e.message));return()=>{active=false}},[business,start,end,history.sales.length]);
@@ -1027,7 +1078,8 @@ export function Reports({ history, business, start, end, onDates }) {
         title="Tablero ejecutivo"
         subtitle="Indicadores de ventas, rentabilidad, caja, cartera e inventario."
       >
-        <a className="export-button" href={tab==="productos"||tab==="inventario"?`/api/inventory.xlsx?business=${business}`:`/api/report.xlsx?business=${business}&start=${start}&end=${end}&kind=${tab==="resumen"?"ventas":tab}`}>Descargar Excel</a>
+        {business === 2 && <Button onClick={() => onAction("delivery_report")}>Materiales pendientes</Button>}
+        {tab!=="datafono" && <a className="export-button" href={tab==="productos"||tab==="inventario"?`/api/inventory.xlsx?business=${business}`:`/api/report.xlsx?business=${business}&start=${start}&end=${end}&kind=${tab==="resumen"?"ventas":tab}`}>Descargar Excel</a>}
         <DateRange start={start} end={end} onApply={onDates} />
       </Head>
       <div className="quick-filters"><Button onClick={()=>quick(1)}>Hoy</Button><Button onClick={yesterday}>Ayer</Button><Button onClick={()=>quick(7)}>Semana</Button><Button onClick={month}>Mes</Button><Button onClick={year}>Año</Button><Button onClick={()=>quick(90)}>90 días</Button></div>
@@ -1040,7 +1092,8 @@ export function Reports({ history, business, start, end, onDates }) {
           {label:"Cartera por cobrar",value:cop(s.receivables),note:"Saldo actual"},
         ]}
       />
-      <div className="tabs report-tabs">{[["resumen","Resumen ejecutivo"],["ventas","Ventas"],["recaudos","Recaudos"],["cartera","Cartera"],["kardex","Kardex"],["productos","Productos"],["inventario","Rotación y compras"],["caja","Caja"],["auditoria","Auditoría"]].map(x=><button key={x[0]} className={tab===x[0]?"active":""} onClick={()=>setTab(x[0])}>{x[1]}</button>)}</div>
+      <div className="tabs report-tabs">{[["resumen","Resumen ejecutivo"],["ventas","Ventas"],["datafono","Datáfono"],["recaudos","Recaudos"],["cartera","Cartera"],["kardex","Kardex"],["productos","Productos"],["inventario","Rotación y compras"],["caja","Caja"],["auditoria","Auditoría"]].map(x=><button key={x[0]} className={tab===x[0]?"active":""} onClick={()=>setTab(x[0])}>{x[1]}</button>)}</div>
+      {tab==="datafono" && <CardFeeReport business={business} start={start} end={end} />}
       {tab==="resumen" && <><div className="grid2"><Panel padded><h2>Evolución diaria de ventas</h2><SalesChart data={daily}/></Panel><Panel padded><h2>Recaudo por medio de pago</h2><Bars data={payments} label="method" value="amount" /></Panel></div><div className="grid2 subsection"><Panel padded><h2>Ventas por categoría</h2><Bars data={categories} label="category" value="sales" /></Panel><Panel title="Desempeño por usuario"><Table headers={["Usuario","Ventas","Transacciones","Margen"]} rows={sellers.map(x=>[x.seller,cop(x.sales),x.transactions,cop(x.margin)])}/></Panel></div></>}
       {tab==="ventas" && <><div className="grid2"><Panel padded><h2>Tendencia del período</h2><SalesChart data={daily}/></Panel><Panel padded><h2>Participación por categoría</h2><Bars data={categories} label="category" value="sales"/></Panel></div><Panel className="subsection" title="Detalle de ventas"><Table headers={["Comprobante","Fecha","Cliente","Vendedor","Total","Costo","Utilidad","Fiado","Estado"]} rows={filteredSales.map(x=>[saleNumber(x,business),dt(x.created),x.customer||"Consumidor final",x.operator,cop(x.total),cop(x.cost),cop(x.total-x.cost),cop(x.original_debt),<Badge tone={x.status==="void"?"red":""}>{x.status==="void"?"Anulada":"Registrada"}</Badge>])}/></Panel></>}
       {tab==="recaudos" && <><Metrics items={[{label:"Total movimientos",value:(history.receivable_moves||[]).filter(x=>x.kind.includes("Abono")).length,note:"Abonos registrados"},{label:"Valor recaudado",value:cop((history.receivable_moves||[]).filter(x=>x.amount<0&&x.kind.includes("Abono")).reduce((n,x)=>n-x.amount,0)),note:"Aplicado a cartera"},{label:"Medios utilizados",value:payments.filter(x=>x.amount>0).length,note:"En el período"},{label:"Cartera restante",value:cop(s.receivables),note:"Saldo actual"}]}/><Panel title="Abonos y documentos afectados"><Table headers={["Fecha","Cliente","Movimiento","Valor aplicado","Saldo posterior","Observación"]} rows={(history.receivable_moves||[]).filter(x=>x.kind.includes("Abono")).map(x=>[dt(x.created),x.customer,x.kind,cop(Math.abs(x.amount)),cop(x.balance_after),x.note||"—"])}/></Panel></>}
@@ -1081,6 +1134,7 @@ export function Settings({ state, history, business, onAction }) {
       />
       <div className="grid2">
         <PrinterSettings />
+        <CardFeeSettings key={business} business={business} initial={state.card_fee_settings} onSaved={()=>onAction("card_fee_refresh")} />
         <Panel padded>
           <h2>{b.name}</h2>
           <p className="muted">

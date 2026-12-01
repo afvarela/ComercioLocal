@@ -24,6 +24,10 @@ DELETE FROM document_emails;
 DELETE FROM payments;
 DELETE FROM cash_moves;
 DELETE FROM stock_moves;
+DELETE FROM card_cash_counts;
+DELETE FROM card_fee_transactions;
+DELETE FROM hardware_delivery_lines;
+DELETE FROM hardware_deliveries;
 DELETE FROM sale_lines;
 DELETE FROM collections;
 DELETE FROM receivables;
@@ -44,6 +48,7 @@ DELETE FROM cloud_attempts;
 DELETE FROM cloud_sessions;
 DELETE FROM sessions;
 DELETE FROM finance_permissions;
+UPDATE card_fee_settings SET user_id=NULL;
 DELETE FROM users;
 
 UPDATE products SET current_cost = 0;

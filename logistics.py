@@ -23,7 +23,7 @@ def logistics_state(store,u,b,search=''):
   term=f"%{clean(search).lower()}%"
   sales=rows(db,"""SELECT s.id,s.number,s.created,s.status,s.customer_id,COALESCE(c.name,'Consumidor final') customer,COALESCE(c.phone,'') phone,
    COALESCE((SELECT SUM(sl.qty-COALESCE((SELECT SUM(sr.qty) FROM sales_return_lines sr JOIN sales_returns r ON r.id=sr.return_id WHERE sr.sale_line_id=sl.id),0)-COALESCE((SELECT SUM(CASE WHEN d.status='Entrega parcial' THEN dl.delivered_qty ELSE dl.qty END) FROM dispatch_lines dl JOIN dispatches d ON d.id=dl.dispatch_id WHERE dl.sale_line_id=sl.id AND d.status!='Cancelado'),0)) FROM sale_lines sl WHERE sl.sale_id=s.id),0) pending_qty
-   FROM sales s LEFT JOIN customers c ON c.id=s.customer_id WHERE s.business_id=? AND s.status='active' AND (CAST(s.number AS TEXT) LIKE ? OR lower(COALESCE(c.name,'')) LIKE ? OR COALESCE(c.phone,'') LIKE ?) ORDER BY s.id DESC LIMIT 60""",(b,term,term,term))
+   FROM sales s LEFT JOIN customers c ON c.id=s.customer_id WHERE s.business_id=? AND s.status='active' AND NOT EXISTS(SELECT 1 FROM hardware_deliveries h WHERE h.sale_id=s.id) AND (CAST(s.number AS TEXT) LIKE ? OR lower(COALESCE(c.name,'')) LIKE ? OR COALESCE(c.phone,'') LIKE ?) ORDER BY s.id DESC LIMIT 60""",(b,term,term,term))
   dispatches=rows(db,"""SELECT d.*,s.number sale_number,COALESCE(c.name,'Consumidor final') customer,u.name creator,
    (SELECT COUNT(*) FROM dispatch_lines WHERE dispatch_id=d.id) line_count FROM dispatches d JOIN sales s ON s.id=d.sale_id LEFT JOIN customers c ON c.id=s.customer_id JOIN users u ON u.id=d.created_by WHERE d.business_id=? ORDER BY d.id DESC""",(b,))
   for item in dispatches:item['lines']=rows(db,'SELECT * FROM dispatch_lines WHERE dispatch_id=?',(item['id'],))
@@ -33,7 +33,7 @@ def logistics_state(store,u,b,search=''):
 
 def sale_options(store,u,b,sale_id):
  with store.connect() as db:
-  sale=one(db,"SELECT s.*,COALESCE(c.name,'Consumidor final') customer,COALESCE(c.phone,'') phone FROM sales s LEFT JOIN customers c ON c.id=s.customer_id WHERE s.id=? AND s.business_id=?",(sale_id,b));require(sale and sale['status']=='active','Factura no disponible para despacho')
+  sale=one(db,"SELECT s.*,COALESCE(c.name,'Consumidor final') customer,COALESCE(c.phone,'') phone FROM sales s LEFT JOIN customers c ON c.id=s.customer_id WHERE s.id=? AND s.business_id=? AND NOT EXISTS(SELECT 1 FROM hardware_deliveries h WHERE h.sale_id=s.id)",(sale_id,b));require(sale and sale['status']=='active','Factura no disponible para despacho')
   lines=rows(db,"""SELECT sl.*,COALESCE((SELECT SUM(sr.qty) FROM sales_return_lines sr JOIN sales_returns r ON r.id=sr.return_id WHERE sr.sale_line_id=sl.id),0) returned_qty,COALESCE((SELECT SUM(CASE WHEN d.status='Entrega parcial' THEN dl.delivered_qty ELSE dl.qty END) FROM dispatch_lines dl JOIN dispatches d ON d.id=dl.dispatch_id WHERE dl.sale_line_id=sl.id AND d.status!='Cancelado'),0) dispatched_qty FROM sale_lines sl WHERE sl.sale_id=? ORDER BY sl.id""",(sale_id,))
   for x in lines:x['pending_qty']=max(0,x['qty']-x['returned_qty']-x['dispatched_qty'])
   sale['lines']=[x for x in lines if x['pending_qty']>0];return sale
@@ -44,7 +44,7 @@ def logistics_command(store,u,b,action,d):
   if action=='create':
    request=clean(d.get('request_id'));require(len(request)>=16,'Identificador inválido');old=one(db,'SELECT id FROM dispatches WHERE business_id=? AND request_id=?',(b,request))
    if old:return {'ok':True,'id':old['id'],'duplicate':True}
-   sale=one(db,"SELECT * FROM sales WHERE id=? AND business_id=? AND status='active'",(int(d.get('sale_id',0)),b));require(sale,'Factura no disponible')
+   sale=one(db,"SELECT * FROM sales WHERE id=? AND business_id=? AND status='active' AND NOT EXISTS(SELECT 1 FROM hardware_deliveries h WHERE h.sale_id=sales.id)",(int(d.get('sale_id',0)),b));require(sale,'Factura no disponible')
    supplied={int(x['sale_line_id']):int(x['qty']) for x in d.get('lines',[]) if int(x.get('qty',0))>0};require(supplied,'Seleccione cantidades para despachar')
    options=sale_options(store,u,b,sale['id']);available={x['id']:x for x in options['lines']}
    for lid,q in supplied.items():require(lid in available and 0<q<=available[lid]['pending_qty'],'La cantidad supera el saldo pendiente')

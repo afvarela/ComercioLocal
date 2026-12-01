@@ -28,27 +28,100 @@ AUTH = pathlib.Path(os.environ["APPDATA"]) / "xdg.config" / ".wrangler" / "confi
 API = "https://api.cloudflare.com/client/v4"
 TOKEN_URL = "https://dash.cloudflare.com/oauth2/token"
 CLIENT_ID = "54d11594-84e4-41aa-b438-e81b8fa78ee7"
+TRANSIENT_HTTP_STATUS = {408, 425, 429, 500, 502, 503, 504}
+API_MAX_ATTEMPTS = 5
 
 
-def api_request(url: str, token: str, method: str = "GET", body: bytes | None = None, content_type: str = "application/json"):
-    request = urllib.request.Request(url, data=body, method=method)
-    request.add_header("Authorization", f"Bearer {token}")
-    if body is not None:
-        request.add_header("Content-Type", content_type)
-    try:
-        with urllib.request.urlopen(request, timeout=90) as response:
-            raw = response.read()
-    except urllib.error.HTTPError as error:
-        raw = error.read()
+def retry_delay(attempt: int, retry_after: str | None = None) -> int:
+    if retry_after:
         try:
-            detail = json.loads(raw).get("errors") or json.loads(raw)
-        except Exception:
-            detail = raw.decode("utf-8", "replace")[:1000]
-        raise RuntimeError(f"Cloudflare respondió HTTP {error.code}: {detail}") from None
-    data = json.loads(raw)
-    if not data.get("success", True):
-        raise RuntimeError(f"Cloudflare rechazó la operación: {data.get('errors')}")
-    return data
+            return max(1, min(60, int(float(retry_after))))
+        except ValueError:
+            pass
+    return min(30, 2 ** attempt)
+
+
+def api_request(
+    url: str,
+    token: str,
+    method: str = "GET",
+    body: bytes | None = None,
+    content_type: str = "application/json",
+    max_attempts: int = API_MAX_ATTEMPTS,
+):
+    last_error: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        request = urllib.request.Request(url, data=body, method=method)
+        request.add_header("Authorization", f"Bearer {token}")
+        if body is not None:
+            request.add_header("Content-Type", content_type)
+        try:
+            with urllib.request.urlopen(request, timeout=90) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as error:
+            raw = error.read()
+            try:
+                parsed = json.loads(raw)
+                detail = parsed.get("errors") or parsed
+            except Exception:
+                detail = raw.decode("utf-8", "replace")[:1000]
+            last_error = RuntimeError(f"Cloudflare respondió HTTP {error.code}: {detail}")
+            if error.code not in TRANSIENT_HTTP_STATUS or attempt >= max_attempts:
+                raise last_error from None
+            delay = retry_delay(attempt, error.headers.get("Retry-After") if error.headers else None)
+            print(
+                f"Cloudflare respondió temporalmente con HTTP {error.code}. "
+                f"Reintento {attempt + 1} de {max_attempts} en {delay} segundos...",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
+            continue
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
+            last_error = RuntimeError(f"No fue posible conectar con Cloudflare: {error}")
+            if attempt >= max_attempts:
+                raise last_error from None
+            delay = retry_delay(attempt)
+            print(
+                f"La conexión con Cloudflare se interrumpió. "
+                f"Reintento {attempt + 1} de {max_attempts} en {delay} segundos...",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
+            continue
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as error:
+            last_error = RuntimeError("Cloudflare devolvió una respuesta que no es JSON válido.")
+            if attempt >= max_attempts:
+                raise last_error from error
+            delay = retry_delay(attempt)
+            print(
+                f"Cloudflare devolvió una respuesta incompleta. "
+                f"Reintento {attempt + 1} de {max_attempts} en {delay} segundos...",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
+            continue
+        if not data.get("success", True):
+            errors = data.get("errors") or []
+            codes = {item.get("code") for item in errors if isinstance(item, dict)}
+            last_error = RuntimeError(f"Cloudflare rechazó la operación: {errors}")
+            if 10002 not in codes or attempt >= max_attempts:
+                raise last_error
+            delay = retry_delay(attempt)
+            print(
+                f"Cloudflare devolvió el error temporal 10002. "
+                f"Reintento {attempt + 1} de {max_attempts} en {delay} segundos...",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
+            continue
+        return data
+    raise last_error or RuntimeError("Cloudflare no respondió después de varios intentos.")
 
 
 def save_oauth(stored: dict, renewed: dict) -> str:
@@ -284,11 +357,13 @@ def verify_worker(token: str, config: dict):
     with urllib.request.urlopen(request, timeout=60) as response:
         content = response.read()
     for required in (
-        b"version:'3.3.9'",
+        b"version:'3.6.2'",
         b"typeof db.one==='function'",
         b"width=/width:72mm/.test(source)?38:28",
         b"s.created>=? AND s.created<?",
         b"product_search MATCH ?",
+        b"/api/hardware-deliveries",
+        b"/api/card-fees",
     ):
         if required not in content:
             raise RuntimeError(f"El Worker publicado no contiene la corrección esperada: {required.decode()}")

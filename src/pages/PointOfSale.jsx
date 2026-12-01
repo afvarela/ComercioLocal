@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Head, Button } from "../components/UI.jsx";
+import { Head, Button, Badge } from "../components/UI.jsx";
 import {
   cop,
   stockLabel,
@@ -40,6 +40,9 @@ export default function PointOfSale({
   useEffect(() => {
     input.current?.focus();
   }, [focusKey]);
+  useEffect(() => {
+    if (customerId) setCustomerPicker(false);
+  }, [customerId]);
   useEffect(() => {
     function captureScanner(event) {
       const tag = event.target?.tagName;
@@ -152,7 +155,7 @@ export default function PointOfSale({
     }
   }
   function chooseProduct(product) {
-    if (business === 2 || product.price) add(product.id, undefined, false, product);
+    if (product.price || product.fixed_price === 0 || (product.fixed_price == null && Number(product.price || 0) <= 0)) add(product.id, undefined, false, product);
     else onAction(state.user.role === "admin" ? "edit_product" : "price_required", product.id);
   }
   function changeMarketView(view) {
@@ -191,7 +194,7 @@ export default function PointOfSale({
                     <td><b>{product.sku}</b></td>
                     <td>{product.name}</td>
                     <td className="description-cell">{product.description || product.category || "—"}</td>
-                    <td>{stockLabel(product.available, product.unit)}</td>
+                    <td>{product.third_party ? <Badge tone="blue">Servicio de tercero</Badge> : product.track_inventory === 0 ? "No controla" : stockLabel(product.available, product.unit)}</td>
                     <td className="number"><b>{product.price ? cop(product.price) : "Sin precio"}</b><small>/{base(product.unit, product.price_basis)}</small></td>
                     <td><button type="button" className="table-add" aria-label={`Agregar ${product.name}`}>{product.price ? "Agregar" : "Definir precio"}</button></td>
                   </tr>)}
@@ -208,12 +211,12 @@ export default function PointOfSale({
             </div>
             <div className="cart-lines">
               {cart.length ? cart.map((line, index) => <div ref={(node) => { cartRefs.current[index] = node; }} className={`cart-line ${index === cartHighlight ? "selected" : ""}`} key={`${line.id}-${index}`} onClick={() => setCartHighlight(index)}>
-                <div className="cart-line-head"><span>{line.name}</span><span>{cop(lineTotal(line))}</span></div>
+                <div className="cart-line-head"><span>{line.name} {Boolean(line.third_party)&&<Badge tone="blue">Servicio de tercero</Badge>}</span><span>{cop(lineTotal(line))}</span></div>
                 <small>{line.sku || (line.unregistered ? "NO REGISTRADO" : "—")}</small>
                 <div className="cart-line-foot"><button type="button" disabled={line.unregistered&&!editableOther(line)} onClick={() => editCartLine(line,index)}>{stockLabel(line.qty, line.unit)} {line.unregistered&&!editableOther(line) ? "" : "✎"}</button><span>{cop(line.price)}/{base(line.unit, line.price_basis)}</span><button type="button" aria-label={`Quitar ${line.name}`} onClick={() => onRemove(index)}>×</button></div>
               </div>) : <div className="empty"><div className="empty-icon">▤</div><strong>Lista para la venta</strong>Agrega productos desde los resultados.</div>}
             </div>
-            <div className="ticket-summary"><div className="row"><span>Productos en la {quoteMode ? "cotización" : "venta"}</span><span>{cart.length}</span></div><div className="total"><span>Total</span><span>{cop(cartTotal(cart))}</span></div><button className="primary checkout" disabled={!cart.length} onClick={() => onAction(quoteMode ? "save_quote" : "checkout")}><span>{quoteMode ? (quoteId ? "Guardar cambios" : "Guardar cotización") : "Cobrar venta"}</span>{!quoteMode&&<kbd className="key">Espacio</kbd>}</button><p className="print-note no-margin" style={{marginTop:12}}>{quoteMode ? "No descuenta ni valida inventario" : "Recibo interno · se genera al confirmar el cobro"}</p></div>
+            <div className="ticket-summary"><div className="row"><span>Productos en la {quoteMode ? "cotización" : "venta"}</span><span>{cart.length}</span></div>{cart.some(line=>line.third_party)&&<><div className="row"><span>Venta propia</span><span>{cop(cart.filter(line=>!line.third_party).reduce((sum,line)=>sum+lineTotal(line),0))}</span></div><div className="row"><span>Servicios de terceros</span><span>{cop(cart.filter(line=>line.third_party).reduce((sum,line)=>sum+lineTotal(line),0))}</span></div></>}<div className="total"><span>Total</span><span>{cop(cartTotal(cart))}</span></div><button className="primary checkout" disabled={!cart.length} onClick={() => onAction(quoteMode ? "save_quote" : "checkout")}><span>{quoteMode ? (quoteId ? "Guardar cambios" : "Guardar cotización") : "Cobrar venta"}</span>{!quoteMode&&<kbd className="key">Espacio</kbd>}</button><p className="print-note no-margin" style={{marginTop:12}}>{quoteMode ? "No descuenta ni valida inventario" : "Recibo interno · se genera al confirmar el cobro"}</p></div>
           </aside>
         </div>
         {customerPicker && <div className="customer-picker-backdrop" role="dialog" aria-modal="true" aria-label="Seleccionar cliente para fiado"><div className="customer-picker-dialog"><div className="dialog-header"><h2>Seleccionar cliente</h2><button type="button" className="close" onClick={() => setCustomerPicker(false)}>×</button></div><label htmlFor="pos-customer-search">Buscar por nombre o cédula</label><input id="pos-customer-search" autoFocus value={customerSearch} onChange={(event) => setCustomerSearch(event.target.value)} placeholder="Nombre o número de documento" autoComplete="off" /><div className="customer-picker-results"><button type="button" className={!customerId ? "selected" : ""} onClick={() => { setCustomerId(""); setCustomerPicker(false); }}>Consumidor final</button>{customerResults.map((customer) => <button type="button" key={customer.id} className={Number(customerId) === customer.id ? "selected" : ""} onClick={() => { setCustomerId(String(customer.id)); setCustomerPicker(false); }}><b>{customer.name}</b><small>CC {customer.document || "Sin documento"} · saldo {cop(customer.balance)}</small></button>)}</div><Button onClick={() => onAction("new_customer")}>+ Crear cliente nuevo</Button></div></div>}
@@ -332,7 +335,7 @@ export default function PointOfSale({
                   {results.slice(0, 90).map((product, index) => <tr key={product.id} className={index === highlight ? "highlight" : ""} onClick={() => chooseProduct(product)}>
                     <td>{product.image ? <img className="market-row-photo" src={product.image} alt="" loading="lazy" /> : <span className="market-row-icon">{product.name.slice(0, 1).toUpperCase()}</span>}</td>
                     <td><b>{product.name}</b><small>{product.description || "Sin descripción"}</small></td>
-                    <td>{product.sku}</td><td>{product.category || "Sin categoría"}</td><td className={product.available <= product.min_stock ? "warn-text" : ""}>{stockLabel(product.available, product.unit)}</td><td className="number"><b>{product.price ? cop(product.price) : "Sin precio"}</b><small>/{base(product.unit, product.price_basis)}</small></td><td><button type="button" className="table-add">{product.price ? "Agregar" : "Precio"}</button></td>
+                    <td>{product.sku}</td><td>{product.third_party ? <Badge tone="blue">Servicio de tercero</Badge> : product.category || "Sin categoría"}</td><td className={product.track_inventory !== 0 && product.available <= product.min_stock ? "warn-text" : ""}>{product.track_inventory === 0 ? "No controla" : stockLabel(product.available, product.unit)}</td><td className="number"><b>{product.price ? cop(product.price) : "Precio al vender"}</b><small>/{base(product.unit, product.price_basis)}</small></td><td><button type="button" className="table-add">{product.fixed_price === 0 ? "Precio y cantidad" : product.price ? "Agregar" : "Precio"}</button></td>
                   </tr>)}
                   {!results.length && !dairyResults.length && <tr><td colSpan="7" className="hardware-empty">No encontramos productos con esa búsqueda.</td></tr>}
                 </tbody>
@@ -346,16 +349,7 @@ export default function PointOfSale({
                 <button
                   key={p.id}
                   className={`product-card ${p.image ? "has-image" : ""} tone-${i % 4} ${i === highlight ? "highlight" : ""}`}
-                  onClick={() =>
-                    p.price
-                      ? add(p.id, undefined, false, p)
-                      : onAction(
-                          state.user.role === "admin"
-                            ? "edit_product"
-                            : "price_required",
-                          p.id,
-                        )
-                  }
+                  onClick={() => chooseProduct(p)}
                 >
                   {p.image && (
                     <img
@@ -369,13 +363,13 @@ export default function PointOfSale({
                   <span className="name">{p.name}</span>
                   <span className="description">{p.description || p.sku}</span>
                   <span className="price">
-                    {p.price ? cop(p.price) : "Asignar precio"}
+                    {p.price ? cop(p.price) : p.track_inventory === 0 ? "Precio al vender" : "Asignar precio"}
                     <small> / {base(p.unit, p.price_basis)}</small>
                   </span>
                   <span
-                    className={`stock ${p.available <= p.min_stock ? "warn-text" : ""}`}
+                    className={`stock ${p.track_inventory !== 0 && p.available <= p.min_stock ? "warn-text" : ""}`}
                   >
-                    {stockLabel(p.available, p.unit)} disponibles
+                    {p.track_inventory === 0 ? "No controla inventario" : `${stockLabel(p.available, p.unit)} disponibles`}
                   </span>
                   <span className="plus">+</span>
                 </button>
@@ -424,7 +418,7 @@ export default function PointOfSale({
               cart.map((l, i) => (
                 <div ref={(node) => { cartRefs.current[i] = node; }} className={`cart-line ${i === cartHighlight ? "selected" : ""}`} key={l.id} onClick={() => setCartHighlight(i)}>
                   <div className="cart-line-head">
-                    <span>{l.name}</span>
+                    <span>{l.name} {Boolean(l.third_party)&&<Badge tone="blue">Servicio de tercero</Badge>}</span>
                     <span>{cop(lineTotal(l))}</span>
                   </div>
                   <div className="cart-line-foot">
@@ -462,6 +456,7 @@ export default function PointOfSale({
               <span>Total</span>
               <span>{cop(cartTotal(cart))}</span>
             </div>
+            {cart.some(line=>line.third_party)&&<div className="cash-summary"><span>Venta propia <b>{cop(cart.filter(line=>!line.third_party).reduce((sum,line)=>sum+lineTotal(line),0))}</b></span><span>Servicios de terceros <b>{cop(cart.filter(line=>line.third_party).reduce((sum,line)=>sum+lineTotal(line),0))}</b></span></div>}
             <button
               className="primary checkout"
               disabled={!cart.length}

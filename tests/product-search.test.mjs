@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { matchesProductSearch } from "../src/lib/productSearch.js";
+import { matchesProductSearch, mergeStableProductResults } from "../src/lib/productSearch.js";
 
 const product = {
   name: "SHAMPOO JOHNSONS ORIGINAL 25ML",
@@ -44,4 +44,20 @@ test("no confunde UM original del Excel con el nombre comercial", () => {
   };
   assert.equal(matchesProductSearch(imported, "ORIGINAL"), false);
   assert.equal(matchesProductSearch(imported, "JUNIORS"), true);
+});
+
+test("mantiene la posición visible cuando llegan resultados remotos", () => {
+  const local = [
+    { id: 7, name: "BUJE PRESION 2 X 1", available: 2 },
+    { id: 8, name: "BUJE PRESION 3 X 2", available: 1 },
+  ];
+  const remote = [
+    { id: 8, name: "BUJE PRESION 3 X 2", available: 5 },
+    { id: 7, name: "BUJE PRESION 2 X 1", available: 9 },
+    { id: 9, name: "BUJE LISO", available: 3 },
+  ];
+  const merged = mergeStableProductResults(local, remote, 90);
+  assert.deepEqual(merged.map((item) => item.id), [7, 8, 9]);
+  assert.equal(merged[0].available, 9);
+  assert.equal(merged[1].available, 5);
 });

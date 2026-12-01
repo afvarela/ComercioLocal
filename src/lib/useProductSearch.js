@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { searchProducts } from "./api.js";
-import { matchesProductSearch } from "./productSearch.js";
+import { matchesProductSearch, mergeStableProductResults } from "./productSearch.js";
 
 export function useProductSearch(business, catalog, query, limit = 90) {
   const text = String(query || "").trim();
@@ -35,7 +35,9 @@ export function useProductSearch(business, catalog, query, limit = 90) {
   }
 
   return {
-    products: text && remote.query === text ? remote.products : local,
+    products: text && remote.query === text
+      ? mergeStableProductResults(local, remote.products, limit)
+      : local,
     exact,
     remote: text && remote.query === text,
   };

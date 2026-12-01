@@ -32,6 +32,7 @@ import {
   Reports,
   Settings,
 } from "./pages/AdminPages.jsx";
+import { DeliveryDialog, PendingDeliveryBar, PendingDeliveryReport } from "./components/HardwareDeliveries.jsx";
 import Checkout from "./components/Checkout.jsx";
 import OperationForm from "./components/OperationForm.jsx";
 import Receipt from "./components/Receipt.jsx";
@@ -180,6 +181,7 @@ export default function App() {
     [failure, setFailure] = useState(""),
     [view, setView] = useState("pos"),
     [cart, setCart] = useState([]),
+    [deliveryRevision, setDeliveryRevision] = useState(0),
     [quoteId, setQuoteId] = useState(null),
     [quoteDraft, setQuoteDraft] = useState(null),
     [customerId, setCustomerId] = useState(""),
@@ -278,6 +280,13 @@ export default function App() {
           else throw e;
         }
       } catch (e) {
+        if ([408, 429, 502, 503, 504].includes(Number(e.status)) || !navigator.onLine) {
+          try {
+            await refresh(business, start, end, { history: false, customers: true });
+            setSetup(null);
+            return;
+          } catch {}
+        }
         setFailure(e.message);
       }
     })();
@@ -398,13 +407,12 @@ export default function App() {
     const p=source?{...source,id:`dairy-${source.id}`,dairy:true,dairy_product_id:source.id,sku:source.code,description:"Recaudo por cuenta de terceros",price_basis:1000,available:Infinity}:options.product || state.products.find((x) => x.id === id);
     if (!p) return;
     const hardware = business === 2 && !p.dairy;
-    const catalogPrice = Number(state.products.find((item) => item.id === p.id)?.price ?? p.price ?? 0);
-    const editablePrice = hardware && (Boolean(p.manualPrice) || catalogPrice <= 0);
-    if (p.price <= 0 && !hardware) {
+    const editablePrice = p.fixed_price === 0 || (p.fixed_price == null && Number(p.price || 0) <= 0) || (hardware && Boolean(p.manualPrice));
+    if (p.price <= 0 && !editablePrice) {
       toast(p.dairy?"Un usuario autorizado debe configurar el precio en Control de lácteos":"Asigna un precio a este producto en Inventario antes de venderlo");
       return;
     }
-    if (index == null && !productNeedsWeight(p) && p.price > 0) {
+    if (index == null && p.track_inventory !== 0 && !productNeedsWeight(p) && p.price > 0) {
       const amount = automaticProductQuantity(p);
       if (!hardware) {
         const validation = validateInventoryQuantity(p, cart, amount);
@@ -429,7 +437,7 @@ export default function App() {
       toast("El producto ya no está disponible en la venta. Vuelve a seleccionarlo.", "error", 4000);
       return;
     }
-    if (!hardware && !p.dairy && Number(p.available ?? 0) <= 0) {
+    if (p.track_inventory !== 0 && !hardware && !p.dairy && Number(p.available ?? 0) <= 0) {
       rejectInventory(p, { available: Number(p.available ?? 0) });
       after?.();
       return;
@@ -457,9 +465,9 @@ export default function App() {
         q = Math.round(raw);
       if (q <= 0 || Math.abs(raw - q) > 0.000001)
         throw Error("Cantidad inválida");
-      const linePrice = business === 2 && modal.allowPrice ? Math.round(Number(d.price) * 100) : Number(p.price || 0);
-      if (business === 2 && modal.allowPrice && (!Number.isFinite(linePrice) || linePrice <= 0)) throw Error("Indica el precio para la cotización o factura");
-      if (business !== 2) {
+      const linePrice = modal.allowPrice ? Math.round(Number(d.price) * 100) : Number(p.price || 0);
+      if (modal.allowPrice && (!Number.isFinite(linePrice) || linePrice <= 0)) throw Error("Indica el precio para la cotización o factura");
+      if (p.track_inventory !== 0 && business !== 2) {
         const validation = validateInventoryQuantity(p, cart, q, modal.index);
         if (!validation.ok) throw Error(rejectInventory(p, validation));
       }
@@ -498,7 +506,7 @@ export default function App() {
       requestId.current=uid(); close(); return;
     }
     let payload = { ...d };
-    if (type === "product") payload = { ...d, id, perishable: !!d.perishable, active: id ? !!d.active : true };
+    if (type === "product") payload = { ...d, id, perishable: !!d.perishable, active: id ? !!d.active : true, fixed_price: !!d.fixed_price, third_party: !!d.third_party, track_inventory: !d.third_party && !d.no_inventory };
     if (type === "customer") payload = { ...d, id, request_id: id ? undefined : modal.requestId };
     if (type === "unregistered_option") payload = { ...d, id, active: id ? !!d.active : true };
     if (["dairy_reservation", "dairy_reservation_reduce", "dairy_reservation_delete"].includes(type)) {
@@ -535,22 +543,34 @@ export default function App() {
     if (type === "deposit_create") payload = { ...d, customer_id: Number(d.customer_id), amount: Number(d.amount), request_id: modal.requestId };
     if (type === "deposit_return") payload = { ...d, deposit_id: id, amount: Number(d.amount), request_id: modal.requestId };
     if (type === "cash_nequi_review") payload = { ...d, amount: d.decision === "adjust" ? Number(d.amount || 0) : 0, reason: d.decision === "adjust" ? d.reason : "", request_id: modal.requestId };
+    if (type === "third_party_payment") payload = { ...d, sale_id: Number(d.sale_id), amount: Number(d.amount), request_id: modal.requestId };
     if (type === "waste") payload.lot_id = id;
     if (type === "repay" || type === "email" || type === "void_sale")
       payload.sale_id = id;
+    if (type === "void_sale" && business === 2) payload.materials_returned = d.materials_returned === "on";
     if (type === "quote_email") payload.quote_id = id;
     if (type === "delete_quote") payload.quote_id = id;
+    if (type === "delete_customer") payload.customer_id = id;
     if (type === "void_purchase") payload.purchase_id = id;
     if (type === "purchase_return") payload.purchase_line_id = id;
-    if (type === "sale_return") payload.sale_id = id;
-    if (["repay", "customer_payment", "correct_collection_method", "deposit_create", "deposit_return", "cash_nequi_review", "initial_stock", "receive", "waste", "void_purchase", "purchase_return", "manual_purchase_return", "sale_return"].includes(type))
+    if (type === "sale_return") {
+      payload.sale_id = id;
+      if (business === 2) {
+        payload.lines = (modal.sale?.lines || [])
+          .map((line) => ({ sale_line_id: Number(line.id), qty: Number(d[`return_qty_${line.id}`] || 0) }))
+          .filter((line) => line.qty > 0);
+        if (!payload.lines.length) throw Error("Marca al menos un artículo y escribe la cantidad a devolver");
+        payload = { sale_id: id, lines: payload.lines, method: d.method, reason: d.reason, note: d.note };
+      }
+    }
+    if (["repay", "customer_payment", "correct_collection_method", "deposit_create", "deposit_return", "cash_nequi_review", "third_party_payment", "initial_stock", "receive", "waste", "void_purchase", "purchase_return", "manual_purchase_return", "sale_return"].includes(type))
       payload.request_id = modal.requestId;
     if (type === "quote")
       payload = {
         ...d,
         quote_id: id || null,
         customer_id: Number(customerId) || null,
-        lines: cart.filter(l=>!l.unregistered).map((l) => ({ product_id: l.id, qty: qty(l.qty, l.unit), ...(business===2?{price:l.price/100}:{}) })),
+        lines: cart.filter(l=>!l.unregistered).map((l) => ({ product_id: l.id, qty: qty(l.qty, l.unit), ...((l.fixed_price===0||(l.fixed_price==null&&Number(l.price||0)<=0)||l.manualPrice)?{price:l.price/100}:{}) })),
         unregistered_lines: cart.filter(l=>l.unregistered).map(unregisteredLinePayload),
       };
     if (type === "user") {
@@ -559,6 +579,7 @@ export default function App() {
       payload.active = id ? Boolean(d.active) : true;
     }
     const result = await command(type, payload);
+    if (type === "void_sale" && business === 2) setDeliveryRevision(value => value + 1);
     if (result.offline && ["deposit_create","deposit_return"].includes(type)) {
       const deposit=(state.customer_deposits||[]).find(item=>String(item.id)===String(id));
       const customer=state.customers.find(item=>Number(item.id)===Number(payload.customer_id))?.name||deposit?.customer;
@@ -570,6 +591,17 @@ export default function App() {
       close();
       await refresh();
       toast(d.decision === "adjust" ? "Salida de efectivo registrada. Ya puedes revisar y cerrar la caja." : "Revisión de Nequi confirmada. Ya puedes cerrar la caja.");
+      return;
+    }
+    if (type === "customer" || type === "delete_customer") {
+      close();
+      try {
+        await refresh(business, start, end, { customers: true, history: view === "customers" });
+        if (type === "customer" && !id && ["pos", "vegetables"].includes(view)) setCustomerId(result.id);
+        toast(type === "delete_customer" ? "Cliente eliminado del directorio" : id ? "Cliente actualizado" : "Cliente creado y disponible en el punto de venta");
+      } catch {
+        toast("El cliente se guardó, pero no fue posible refrescar la lista. Intenta sincronizar nuevamente.", "error", 5000);
+      }
       return;
     }
     if (["waste", "product", "receive"].includes(type)) {
@@ -635,7 +667,7 @@ export default function App() {
     const shouldPrint = payload._print_receipt !== false;
     delete payload._print_receipt;
     const saleCart = cart.map((item) => ({ ...item }));
-    payload._offline = {
+    if (!payload.quote_id) payload._offline = {
       total: cartTotal(saleCart),
       operator: state.user.name,
       customer: state.customers.find((customer) => customer.id === Number(payload.customer_id))?.name || null,
@@ -648,10 +680,12 @@ export default function App() {
         price: item.price,
         price_basis: item.price_basis,
         total: lineTotal(item),
+        third_party: Boolean(item.third_party),
       })),
     };
     // Solo la escritura de la venta bloquea el diálogo. Impresión y refresco continúan en segundo plano.
     const r = await command("sale", payload);
+    if (r.delivery_id) setDeliveryRevision(value => value + 1);
     setCart([]);
     setQuoteId(null);
     setQuoteDraft(null);
@@ -671,6 +705,7 @@ export default function App() {
           requestId: payload.request_id,
           cart: saleCart,
           payments: payload.payments,
+          cardFee: payload.card_fee,
           total: cartTotal(saleCart),
           cashReceived: payload.cash_received,
           change: payload.change_given,
@@ -794,6 +829,9 @@ export default function App() {
         case "edit_customer":
           form("customer", id);
           break;
+        case "delete_customer":
+          form("delete_customer", id);
+          break;
         case "business_settings":
           form("settings");
           break;
@@ -814,13 +852,21 @@ export default function App() {
           break;
         case "checkout":
           if (!cart.length) return;
+          if (quoteDraft?.mode === "convert" && quoteId) return action("convert_quote", quoteId);
+          if (quoteDraft) return action("save_quote");
           form(state.cash ? "checkout" : "open_cash");
           break;
         case "close_cash":
           form(state.cash?.nequi_review_required ? "cash_nequi_review" : "close_cash");
           break;
+        case "card_fee_refresh":
+          await refresh();
+          break;
         case "cash_nequi_adjustment":
           form("cash_nequi_review", null, { forceAdjustment: true });
+          break;
+        case "third_party_payment":
+          form("third_party_payment", id);
           break;
         case "customer_statement": {
           const customer = state.customers.find((item) => Number(item.id) === Number(id));
@@ -854,9 +900,25 @@ export default function App() {
         case "clear_cart":
           if (cart.length) form("clear_cart");
           break;
-        case "edit_quote":
+        case "hardware_delivery": {
+          if (business !== 2) return;
+          const delivery = await api(2, "/api/hardware-deliveries?id=" + id);
+          form("hardware_delivery", id, { delivery });
+          break;
+        }
+        case "delivery_report":
+          if (business === 2) setView("delivery_report");
+          break;
         case "convert_quote": {
-          const editing = a === "edit_quote";
+          const resumed = quoteDraft?.mode === "convert" && Number(quoteId) === Number(id);
+          if (cart.length && !resumed) throw Error("Guarda o vacía la venta actual antes de facturar la cotización.");
+          if (!online || state.degraded) throw Error("Conéctate al servidor para facturar la cotización.");
+          if (!state.cash) { form("open_cash"); break; }
+          const quote = await api(2, "/api/hardware-deliveries?quote=" + id);
+          form("checkout", id, { quote });
+          break;
+        }
+        case "edit_quote": {
           if (cart.length) {
             toast(
               "Guarda o vacía la venta actual antes de cargar la cotización",
@@ -869,17 +931,15 @@ export default function App() {
             const p = state.products.find((p) => p.id === l.product_id);
             if (!p)
               throw Error("La cotización contiene un producto no disponible");
-            return { ...p, qty: l.qty, price: l.price, manualPrice: Number(p.price || 0) <= 0 };
+            return { ...p, qty: l.qty, price: l.price, manualPrice: p.fixed_price === 0 };
           });
           setCart(lines);
           setQuoteId(id);
-          setQuoteDraft({ id, mode: editing ? "edit" : "convert", valid_until: q.valid_until, note: q.note || "" });
+          setQuoteDraft({ id, mode: "edit", valid_until: q.valid_until, note: q.note || "" });
           setCustomerId(q.customer_id || "");
           requestId.current = uid();
           setView("pos");
-          toast(editing
-            ? "Cotización cargada para editar. Guarda los cambios desde el punto de venta."
-            : "Cotización cargada con los precios cotizados. Las existencias se validarán al facturar.");
+          toast("Cotización cargada para editar. Guarda los cambios desde el punto de venta.");
           break;
         }
         case "delete_quote":
@@ -956,6 +1016,7 @@ export default function App() {
             requestId: pendingSale.requestId,
             cart: meta.items || [],
             payments: data.payments || [],
+            cardFee: data.card_fee,
             total: Number(meta.total || 0),
             cashReceived: data.cash_received,
             change: data.change_given,
@@ -1012,6 +1073,7 @@ export default function App() {
     end,
     onDates: dates,
     inventoryLocked: state.degraded || !online,
+    deliveryRevision,
   };
   const pages = {
     inventory: Inventory,
@@ -1021,6 +1083,7 @@ export default function App() {
     cash: Cash,
     sales: Sales,
     quotes: Quotes,
+    delivery_report: PendingDeliveryReport,
     reports: Reports,
     settings: Settings,
     accounting: Accounting,
@@ -1113,6 +1176,9 @@ export default function App() {
             {switching ? (
               <div className="loading">Cambiando de negocio…</div>
             ) : view === "pos" || view === "vegetables" ? (
+              <>
+              {business === 2 && view === "pos" && <PendingDeliveryBar revision={deliveryRevision}
+                onOpen={id => action("hardware_delivery",id)} />}
               <PointOfSale
                 key={`${business}-${view}`}
                 vegetables={view === "vegetables"}
@@ -1132,6 +1198,7 @@ export default function App() {
                   requestId.current = uid();
                 }}
               />
+              </>
             ) : (
               <Page {...common} initialSaleId={view === "dispatches" ? dispatchSaleId : null} onInitialSaleHandled={() => setDispatchSaleId(null)} onBack={() => setView("pos")} />
             )}
@@ -1141,17 +1208,25 @@ export default function App() {
       {modal?.type === "checkout" ? (
         <Checkout
           key={modal.key}
-          total={cartTotal(cart)}
+          total={modal.quote?.total ?? cartTotal(cart)}
           business={business}
           cart={cart}
           customers={state.customers}
           customerDeposits={state.customer_deposits || []}
-          customerId={customerId}
-          requestId={requestId.current}
-          quoteId={quoteId}
+          customerId={modal.quote ? modal.quote.customer_id : customerId}
+          requestId={modal.quote ? modal.requestId : requestId.current}
+          quoteId={modal.quote?.id ?? quoteId}
+          quote={modal.quote}
+          cardSettings={state.card_fee_settings}
           onClose={close}
           onSave={saveSale}
         />
+      ) : modal?.type === "hardware_delivery" ? (
+        <DeliveryDialog key={modal.key} initial={modal.delivery} onClose={close}
+          online={online && !state.degraded} onChanged={() => {
+            setDeliveryRevision(value => value + 1);
+            refresh().catch(() => {});
+          }} />
       ) : modal?.type === "receipt" ? (
         <Receipt
           key={modal.key}

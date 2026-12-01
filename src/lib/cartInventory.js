@@ -10,7 +10,7 @@ export function validateInventoryQuantity(product, cart, requested, editingIndex
   if (!Number.isFinite(quantity) || quantity <= 0 || !Number.isInteger(quantity)) {
     return { ok: false, reason: "invalid", available: Number(product?.available || 0) };
   }
-  if (product?.dairy || product?.available === Infinity) {
+  if (product?.dairy || product?.track_inventory === 0 || product?.available === Infinity) {
     return { ok: true, requested: quantity, total: quantity, available: Infinity };
   }
   const available = Number(product?.available ?? 0);

@@ -58,6 +58,10 @@ DELETE FROM email_queue;
 DELETE FROM unregistered_sale_lines;
 DELETE FROM unregistered_options;
 DELETE FROM payments;
+DELETE FROM card_cash_counts;
+DELETE FROM card_fee_transactions;
+DELETE FROM hardware_delivery_lines;
+DELETE FROM hardware_deliveries;
 DELETE FROM sale_lines;
 DELETE FROM sales;
 DELETE FROM quotes;
@@ -74,6 +78,7 @@ DELETE FROM cloud_sessions;
 DELETE FROM cloud_attempts;
 DELETE FROM sessions;
 DELETE FROM products;
+UPDATE card_fee_settings SET user_id=NULL;
 DELETE FROM users;
 DELETE FROM dairy_products;
 

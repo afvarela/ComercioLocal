@@ -39,14 +39,14 @@ test("ferretería cotiza sin stock y permite definir el precio por línea", () =
   const cloud = fs.readFileSync(new URL("../cloudflare/store.mjs", import.meta.url), "utf8");
   assert.match(app, /const hardware = business === 2/);
   assert.match(app, /allowPrice: editablePrice/);
-  assert.match(app, /business===2\?\{price:l\.price\/100\}/);
-  assert.match(checkout, /business===2\?\{price:line\.price\/100\}/);
+  assert.match(app, /l\.fixed_price===0/);
+  assert.match(checkout, /line\.fixed_price===0/);
   assert.match(form, /La existencia se validará únicamente al confirmar la factura/);
-  assert.match(form, /Puede dejar el precio en \$0/);
-  assert.match(local, /line_price=money\(item\['price'\]\) if b==2/);
-  assert.match(cloud, /linePrice=b===2/);
-  assert.match(local, /if stock:/);
-  assert.match(cloud, /if\(stock\)/);
+  assert.match(form, /Precio sugerido \(puede ser \$0\)/);
+  assert.match(local, /not p\['fixed_price'\]/);
+  assert.match(cloud, /!p\.fixed_price/);
+  assert.match(local, /if stock and p\['track_inventory'\]:/);
+  assert.match(cloud, /if\(stock&&p\.track_inventory\)/);
 });
 
 test("una cotización pendiente vuelve al POS y se actualiza con el mismo número", () => {
@@ -58,16 +58,31 @@ test("una cotización pendiente vuelve al POS y se actualiza con el mismo númer
   assert.match(pages, /onAction\("edit_quote", q\.id\)/);
   assert.match(app, /case "edit_quote"/);
   assert.match(app, /quote_id: id \|\| null/);
-  assert.match(app, /setQuoteDraft\(\{ id, mode: editing \? "edit" : "convert", valid_until: q\.valid_until, note: q\.note/);
+  assert.match(app, /setQuoteDraft\(\{ id, mode: "edit", valid_until: q\.valid_until, note: q\.note/);
   assert.match(form, /Editar cotización COT-/);
   assert.match(form, /config\.quote\?\.valid_until/);
   assert.match(local, /UPDATE quotes SET customer_id=\?,valid_until=\?,lines=\?,total=\?,note=\?/);
   assert.match(cloud, /UPDATE quotes SET customer_id=\?,valid_until=\?,lines=\?,total=\?,note=\?/);
   assert.match(local, /No se puede editar una cotización convertida en venta/);
   assert.match(cloud, /No se puede editar una cotización convertida en venta/);
-  assert.match(app, /const editablePrice = hardware && \(Boolean\(p\.manualPrice\) \|\| catalogPrice <= 0\)/);
-  assert.match(app, /manualPrice: Number\(p\.price \|\| 0\) <= 0/);
+  assert.match(app, /const editablePrice = p\.fixed_price === 0/);
+  assert.match(app, /manualPrice: p\.fixed_price === 0/);
   assert.match(form, /config\.allowPrice && <MoneyField/);
+});
+
+test("ventas y cotizaciones conservan y filtran los documentos relacionados", () => {
+  const pages = fs.readFileSync(new URL("../src/pages/AdminPages.jsx", import.meta.url), "utf8");
+  const checkout = fs.readFileSync(new URL("../src/components/Checkout.jsx", import.meta.url), "utf8");
+  const local = fs.readFileSync(new URL("../server.py", import.meta.url), "utf8");
+  const cloud = fs.readFileSync(new URL("../cloudflare/read.mjs", import.meta.url), "utf8");
+  assert.match(pages, /Número de factura/);
+  assert.match(pages, /Cotización origen/);
+  assert.match(pages, /Número de cotización/);
+  assert.match(pages, /Factura generada/);
+  assert.match(pages, /converted_sale_number/);
+  assert.match(checkout, /Esta factura se generará desde la cotización/);
+  assert.match(local, /cs\.number converted_sale_number/);
+  assert.match(cloud, /cs\.number converted_sale_number/);
 });
 
 test("OTROS permite editar descripción cantidad y precio sin duplicar la fila", () => {
@@ -86,6 +101,27 @@ test("OTROS permite editar descripción cantidad y precio sin duplicar la fila",
   assert.match(form, /defaultValue=\{Number\(line\.price\|\|0\)\/100\}/);
   assert.match(local, /'name':description,'description':note/);
   assert.match(cloud, /name:description,description:note/);
+});
+
+test("clientes se refrescan en el POS y solo se eliminan sin saldo", () => {
+  const app = fs.readFileSync(new URL("../src/App.jsx", import.meta.url), "utf8");
+  const pos = fs.readFileSync(new URL("../src/pages/PointOfSale.jsx", import.meta.url), "utf8");
+  const page = fs.readFileSync(new URL("../src/pages/AdminPages.jsx", import.meta.url), "utf8");
+  const form = fs.readFileSync(new URL("../src/components/OperationForm.jsx", import.meta.url), "utf8");
+  const local = fs.readFileSync(new URL("../server.py", import.meta.url), "utf8");
+  const cloud = fs.readFileSync(new URL("../cloudflare/store.mjs", import.meta.url), "utf8");
+  const read = fs.readFileSync(new URL("../cloudflare/read.mjs", import.meta.url), "utf8");
+  const migration = fs.readFileSync(new URL("../cloudflare/migrations/0030_customer_active.sql", import.meta.url), "utf8");
+  assert.match(app, /refresh\(business, start, end, \{ customers: true, history: view === "customers" \}\)/);
+  assert.match(app, /setCustomerId\(result\.id\)/);
+  assert.match(pos, /if \(customerId\) setCustomerPicker\(false\)/);
+  assert.match(page, /Number\(c\.balance\|\|0\)<=0&&<Button className="danger"/);
+  assert.match(form, /case "delete_customer"/);
+  assert.match(local, /action=='delete_customer'/);
+  assert.match(local, /saldo fiado pendiente/);
+  assert.match(cloud, /action==='delete_customer'/);
+  assert.match(read, /c\.business_id=\? AND c\.active=1/);
+  assert.match(migration, /ALTER TABLE customers ADD COLUMN active/);
 });
 
 test("los formularios del POS no dependen del historial completo", () => {
@@ -295,6 +331,8 @@ test("ventas y reportes combinan filtros sin nuevas consultas por cada tecla", (
   assert.match(pages, /categoryFilter/);
   assert.match(pages, /paymentFilter/);
   assert.match(pages, /filteredSales/);
+  assert.match(pages, /label: "Utilidad real"/);
+  assert.match(pages, /realNetSales - realNetCost/);
 });
 
 test("el POS muestra el error de inventario arriba y sin bloquear", () => {
@@ -311,6 +349,7 @@ test("la búsqueda remota tiene debounce y usa el índice FTS", () => {
   const migration = fs.readFileSync(new URL("../cloudflare/migrations/0012_product_search_fts.sql", import.meta.url), "utf8");
   const cleanMigration = fs.readFileSync(new URL("../cloudflare/migrations/0013_clean_product_search.sql", import.meta.url), "utf8");
   assert.match(hook, /}, 280\)/);
+  assert.match(hook, /mergeStableProductResults\(local, remote\.products, limit\)/);
   assert.match(read, /product_search MATCH \?/);
   assert.match(migration, /tokenize='trigram remove_diacritics 1'/);
   assert.match(cleanMigration, /LIKE 'importado desde excel,%'/);
@@ -395,4 +434,61 @@ test("existencias por lote se actualiza desde una ruta independiente", () => {
   assert.match(pages, /Se conserva la última información disponible/);
   assert.match(worker, /path==='\/api\/inventory-lots'/);
   assert.match(read, /export async function inventoryLots/);
+});
+
+test("un artículo puede venderse con precio y cantidad sin controlar inventario", () => {
+  const form = fs.readFileSync(new URL("../src/components/OperationForm.jsx", import.meta.url), "utf8");
+  const app = fs.readFileSync(new URL("../src/App.jsx", import.meta.url), "utf8");
+  const checkout = fs.readFileSync(new URL("../src/components/Checkout.jsx", import.meta.url), "utf8");
+  const local = fs.readFileSync(new URL("../server.py", import.meta.url), "utf8");
+  const cloud = fs.readFileSync(new URL("../cloudflare/store.mjs", import.meta.url), "utf8");
+  assert.match(form, /Artículo no maneja inventario/);
+  assert.match(form, /name="no_inventory"/);
+  assert.match(app, /track_inventory: !d\.third_party && !d\.no_inventory/);
+  assert.match(checkout, /line\.fixed_price===0/);
+  assert.match(local, /if stock and p\['track_inventory'\]/);
+  assert.match(cloud, /if\(stock&&p\.track_inventory\)/);
+});
+
+test("el carrito no imprime el cero numérico de la bandera servicio de tercero", () => {
+  const pos = fs.readFileSync(new URL("../src/pages/PointOfSale.jsx", import.meta.url), "utf8");
+  assert.match(pos, /Boolean\(line\.third_party\)&&<Badge/);
+  assert.match(pos, /Boolean\(l\.third_party\)&&<Badge/);
+  assert.doesNotMatch(pos, /\{(?:line|l)\.third_party&&<Badge/);
+});
+
+test("confirmar e imprimir una venta creada desde cotización no imprime automáticamente el despacho", () => {
+  const app = fs.readFileSync(new URL("../src/App.jsx", import.meta.url), "utf8");
+  assert.match(app, /printReceipt\(business, "sale", r\.id\)/);
+  assert.doesNotMatch(app, /printReceipt\(business, "hardware_delivery", r\.delivery_id\)/);
+});
+
+test("las facturas enlazan sus notas de devolución y Banco muestra la salida Nequi separada", () => {
+  const pages = fs.readFileSync(new URL("../src/pages/AdminPages.jsx", import.meta.url), "utf8");
+  const accounting = fs.readFileSync(new URL("../src/pages/Accounting.jsx", import.meta.url), "utf8");
+  const localFinance = fs.readFileSync(new URL("../finance.py", import.meta.url), "utf8");
+  const cloudFinance = fs.readFileSync(new URL("../cloudflare/finance.mjs", import.meta.url), "utf8");
+  assert.match(pages, /return_notes/);
+  assert.match(pages, /receipt_sale_return/);
+  assert.match(accounting, /Notas de devolución/);
+  assert.match(accounting, /"sale_return"/);
+  assert.match(localFinance, /sync_nequi_returns/);
+  assert.match(cloudFinance, /syncNequiReturns/);
+  assert.doesNotMatch(localFinance, /method='Nequi' AND p\.kind IN \('Venta','Devolución','Anulación'\)/);
+  assert.doesNotMatch(cloudFinance, /method='Nequi' AND p\.kind IN \('Venta','Devolución','Anulación'\)/);
+});
+
+test("Ventas y recibos agrupa acciones por fila y el POS conserva sus botones separados", () => {
+  const pos = fs.readFileSync(new URL("../src/pages/PointOfSale.jsx", import.meta.url), "utf8");
+  const pages = fs.readFileSync(new URL("../src/pages/AdminPages.jsx", import.meta.url), "utf8");
+  const css = fs.readFileSync(new URL("../public/style.css", import.meta.url), "utf8");
+  assert.match(pos, /onAction\("deposit_create"\).*Registrar depósito/s);
+  assert.match(pos, /onAction\("unregistered_product"\).*Producto no registrado/s);
+  assert.doesNotMatch(pos, /pos-more-menu/);
+  assert.match(pages, /className="sale-actions-select"/);
+  assert.match(pages, /Opciones…/);
+  assert.match(pages, /saleActions\(s\)/);
+  assert.match(pages, /className="return-note-link"/);
+  assert.match(css, /\.sale-actions-select/);
+  assert.match(css, /\.return-note-link/);
 });

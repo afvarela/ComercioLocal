@@ -1,8 +1,14 @@
+import { cardFee } from '../cloudflare/card-fees.mjs';
+import { cardReport } from '../cloudflare/card-fee-store.mjs';
+import { financeState } from '../cloudflare/finance.mjs';
+import { history as salesHistory, receipt, receiptText, state as readState } from '../cloudflare/read.mjs';
 import test from 'node:test';
+import {readFileSync,readdirSync} from 'node:fs';
+import {deliveryQuery,deliveryReceipt} from '../cloudflare/hardware-deliveries.mjs';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {logisticsCommand} from '../cloudflare/logistics.mjs';
-import {command as storeCommand} from '../cloudflare/store.mjs';
+import {command as storeCommand,today} from '../cloudflare/store.mjs';
 import {stockHistory,customerStatement} from '../cloudflare/read.mjs';
 import {dairyCommand,dairyState} from '../cloudflare/dairy.mjs';
 
@@ -53,8 +59,8 @@ test('D1 conserva el estado activo al editar un producto y solo lo cambia de for
   db.db.exec(`
     CREATE TABLE cloud_revision(id INTEGER PRIMARY KEY,version INTEGER NOT NULL);
     INSERT INTO cloud_revision VALUES(1,0);
-    CREATE TABLE products(id INTEGER PRIMARY KEY,business_id INTEGER,sku TEXT,barcode TEXT,name TEXT,description TEXT,category TEXT,unit TEXT,price INTEGER,min_stock INTEGER,max_stock INTEGER,reorder_point INTEGER,lead_time_days INTEGER,perishable INTEGER,active INTEGER,price_basis INTEGER,current_cost INTEGER);
-    INSERT INTO products VALUES(1,1,'SKU-1',NULL,'Producto','', '', 'und',500000,0,0,0,3,0,1,1000,300000);
+    CREATE TABLE products(id INTEGER PRIMARY KEY,business_id INTEGER,sku TEXT,barcode TEXT,name TEXT,description TEXT,category TEXT,unit TEXT,price INTEGER,min_stock INTEGER,max_stock INTEGER,reorder_point INTEGER,lead_time_days INTEGER,perishable INTEGER,active INTEGER,price_basis INTEGER,current_cost INTEGER,track_inventory INTEGER DEFAULT 1,fixed_price INTEGER DEFAULT 1,third_party INTEGER DEFAULT 0);
+    INSERT INTO products VALUES(1,1,'SKU-1',NULL,'Producto','', '', 'und',500000,0,0,0,3,0,1,1000,300000,1,1,0);
     CREATE TABLE lots(id INTEGER PRIMARY KEY,business_id INTEGER,product_id INTEGER,qty INTEGER,cost INTEGER,cost_basis INTEGER);
     INSERT INTO lots VALUES(1,1,1,10,300000,1000);
     CREATE TABLE stock_moves(id INTEGER PRIMARY KEY,business_id INTEGER,product_id INTEGER,lot_id INTEGER,user_id INTEGER,created TEXT,qty INTEGER,kind TEXT,reference TEXT,cost INTEGER,cost_basis INTEGER,balance_before INTEGER NOT NULL DEFAULT 0,balance_after INTEGER,note TEXT,request_id TEXT);
@@ -82,8 +88,8 @@ test('D1 guarda el costo de recepción y actualiza el costo promedio del product
   db.db.exec(`
     CREATE TABLE cloud_revision(id INTEGER PRIMARY KEY,version INTEGER NOT NULL);
     INSERT INTO cloud_revision VALUES(1,0);
-    CREATE TABLE products(id INTEGER PRIMARY KEY,business_id INTEGER,sku TEXT,barcode TEXT,name TEXT,description TEXT,category TEXT,unit TEXT,price INTEGER,min_stock INTEGER,max_stock INTEGER,reorder_point INTEGER,lead_time_days INTEGER,perishable INTEGER,active INTEGER,price_basis INTEGER,current_cost INTEGER);
-    INSERT INTO products VALUES(1,1,'ACEITE-1',NULL,'Aceite','', 'Mercado', 'und',500000,0,0,0,3,0,1,1,0);
+    CREATE TABLE products(id INTEGER PRIMARY KEY,business_id INTEGER,sku TEXT,barcode TEXT,name TEXT,description TEXT,category TEXT,unit TEXT,price INTEGER,min_stock INTEGER,max_stock INTEGER,reorder_point INTEGER,lead_time_days INTEGER,perishable INTEGER,active INTEGER,price_basis INTEGER,current_cost INTEGER,track_inventory INTEGER DEFAULT 1);
+    INSERT INTO products VALUES(1,1,'ACEITE-1',NULL,'Aceite','', 'Mercado', 'und',500000,0,0,0,3,0,1,1,0,1);
     CREATE TABLE lots(id INTEGER PRIMARY KEY,business_id INTEGER,product_id INTEGER,code TEXT,expires TEXT,qty INTEGER,cost INTEGER,cost_basis INTEGER,supplier TEXT,reference TEXT,created TEXT,original_qty INTEGER,purchase_id INTEGER,status TEXT);
     CREATE TABLE purchases(id INTEGER PRIMARY KEY,business_id INTEGER,number INTEGER,supplier TEXT,reference TEXT,created TEXT,user_id INTEGER,total INTEGER,status TEXT,note TEXT,request_id TEXT);
     CREATE TABLE purchase_lines(id INTEGER PRIMARY KEY,purchase_id INTEGER,product_id INTEGER,lot_id INTEGER,qty INTEGER,returned_qty INTEGER DEFAULT 0,cost INTEGER,cost_basis INTEGER,total INTEGER);
@@ -137,12 +143,13 @@ test('D1 descuenta una venta una sola vez y conserva antes y después',async()=>
     INSERT INTO cloud_revision VALUES(1,0);
     CREATE TABLE cash_sessions(id INTEGER PRIMARY KEY,business_id INTEGER,user_id INTEGER,opened TEXT,closed TEXT,opening INTEGER);
     INSERT INTO cash_sessions VALUES(1,1,3,'2026-11-06T12:00:00.000Z',NULL,0);
-    CREATE TABLE products(id INTEGER PRIMARY KEY,business_id INTEGER,sku TEXT,barcode TEXT,name TEXT,description TEXT,category TEXT,unit TEXT,price INTEGER,min_stock INTEGER,max_stock INTEGER,reorder_point INTEGER,lead_time_days INTEGER,perishable INTEGER,active INTEGER,price_basis INTEGER,current_cost INTEGER);
-    INSERT INTO products VALUES(1,1,'SKU-1','7701','Producto venta','','Mercado','und',500000,0,0,0,3,0,1,1,300000);
+    CREATE TABLE products(id INTEGER PRIMARY KEY,business_id INTEGER,sku TEXT,barcode TEXT,name TEXT,description TEXT,category TEXT,unit TEXT,price INTEGER,min_stock INTEGER,max_stock INTEGER,reorder_point INTEGER,lead_time_days INTEGER,perishable INTEGER,active INTEGER,price_basis INTEGER,current_cost INTEGER,track_inventory INTEGER DEFAULT 1,fixed_price INTEGER DEFAULT 1,third_party INTEGER DEFAULT 0);
+    INSERT INTO products VALUES(1,1,'SKU-1','7701','Producto venta','','Mercado','und',500000,0,0,0,3,0,1,1,300000,1,1,0);
     CREATE TABLE lots(id INTEGER PRIMARY KEY,business_id INTEGER,product_id INTEGER,code TEXT,expires TEXT,qty INTEGER,cost INTEGER,cost_basis INTEGER,supplier TEXT,reference TEXT,created TEXT,original_qty INTEGER,purchase_id INTEGER,status TEXT);
     INSERT INTO lots VALUES(1,1,1,'LOTE-1',NULL,10,300000,1,'Proveedor','','2026-11-06T12:00:00.000Z',10,NULL,'Activo');
-    CREATE TABLE sales(id INTEGER PRIMARY KEY,business_id INTEGER,number INTEGER,user_id INTEGER,cash_id INTEGER,customer_id INTEGER,created TEXT,total INTEGER,dairy_total INTEGER,cost INTEGER,debt INTEGER,original_debt INTEGER,due TEXT,request_id TEXT UNIQUE,quote_id INTEGER,cash_received INTEGER,change_given INTEGER,status TEXT DEFAULT 'active');
-    CREATE TABLE sale_lines(id INTEGER PRIMARY KEY,sale_id INTEGER,product_id INTEGER,name TEXT,sku TEXT,unit TEXT,qty INTEGER,price INTEGER,total INTEGER,cost INTEGER,allocations TEXT,price_basis INTEGER);
+    CREATE TABLE sales(id INTEGER PRIMARY KEY,business_id INTEGER,number INTEGER,user_id INTEGER,cash_id INTEGER,customer_id INTEGER,created TEXT,total INTEGER,third_party_total INTEGER DEFAULT 0,dairy_total INTEGER,cost INTEGER,debt INTEGER,original_debt INTEGER,due TEXT,request_id TEXT UNIQUE,quote_id INTEGER,cash_received INTEGER,change_given INTEGER,status TEXT DEFAULT 'active');
+    CREATE TABLE sale_lines(id INTEGER PRIMARY KEY,sale_id INTEGER,product_id INTEGER,name TEXT,sku TEXT,unit TEXT,qty INTEGER,price INTEGER,total INTEGER,cost INTEGER,allocations TEXT,price_basis INTEGER,third_party INTEGER DEFAULT 0);
+    CREATE TABLE third_party_collections(id INTEGER PRIMARY KEY,business_id INTEGER,sale_id INTEGER,cash_id INTEGER,method TEXT,amount INTEGER,created TEXT);
     CREATE TABLE stock_moves(id INTEGER PRIMARY KEY,business_id INTEGER,product_id INTEGER,lot_id INTEGER,user_id INTEGER,created TEXT,qty INTEGER,kind TEXT,reference TEXT,cost INTEGER,cost_basis INTEGER,balance_before INTEGER,balance_after INTEGER,note TEXT,request_id TEXT);
     CREATE UNIQUE INDEX idx_stock_moves_request ON stock_moves(business_id,request_id) WHERE request_id IS NOT NULL;
     CREATE TABLE payments(id INTEGER PRIMARY KEY,business_id INTEGER,sale_id INTEGER,cash_id INTEGER,user_id INTEGER,created TEXT,method TEXT,amount INTEGER,kind TEXT,reference TEXT);
@@ -310,4 +317,237 @@ test('D1 crea reduce y elimina reservas de lácteos',async()=>{
   assert.deepEqual({...db.db.prepare('SELECT qty,status FROM dairy_reservations WHERE id=?').get(created.id)},{qty:2,status:'Pendiente'});
   await dairyCommand(db,user,'reservation_delete',{id:created.id});
   assert.equal(db.db.prepare('SELECT status FROM dairy_reservations WHERE id=?').get(created.id).status,'Eliminada');
+});
+
+test('D1 registra entregas concurrentes de una factura una sola vez y conserva su pago',async()=>{
+  const db=new SQLiteD1();
+  const migrations=new URL('../cloudflare/migrations/',import.meta.url);
+  for(const file of readdirSync(migrations).sort())db.db.exec(readFileSync(new URL(file,migrations),'utf8'));
+  db.db.exec("INSERT INTO users(id,username,name,password,role) VALUES(1,'admin','Operador','test','admin')");
+  const user={id:1,name:'Operador',role:'admin'};
+  const run=(action,data)=>storeCommand(db,user,2,action,data);
+  const get=(args={})=>deliveryQuery(db,2,new URLSearchParams(args));
+  // A D1 batch commits atomically, including the revision check.
+  let queue=Promise.resolve();
+  db.batch=statements=>{
+    const commit=queue.then(async()=>{
+      db.db.exec('BEGIN IMMEDIATE');
+      try{
+        const result=[];
+        for(const statement of statements)result.push(await statement.run());
+        db.db.exec('COMMIT');
+        return result;
+      }catch(error){db.db.exec('ROLLBACK');throw error;}
+    });
+    queue=commit.catch(()=>{});
+    return commit;
+  };
+  const p=await run('product',{sku:'MART',name:'Martillo',unit:'und',price:5000});
+  const q=await run('quote',{valid_until:today(),lines:[{product_id:p.id,qty:5}]});
+  await run('open_cash',{opening:0});
+  await run('receive',{product_id:p.id,qty:2,cost:3000});
+  const prepared=await get({quote:q.id});
+  const payload={quote_id:q.id,quote_snapshot:prepared.snapshot,delivery_mode:'partial',
+    deliveries:{[p.id]:2},request_id:crypto.randomUUID(),payments:[{method:'Efectivo',amount:25000}]};
+  await assert.rejects(run('sale',{...payload,deliveries:{[p.id]:3}}),/Existencias insuficientes/);
+  assert.equal(db.db.prepare('SELECT COUNT(*) n FROM sales').get().n,0);
+  const sale=await run('sale',payload);
+  assert.equal((await run('sale',payload)).delivery_id,sale.delivery_id);
+  const linked=await salesHistory(db,user,2,today(),today());
+  assert.equal(linked.sales.find(item=>item.id===sale.id).quote_id,q.id);
+  const linkedQuote=linked.quotes.find(item=>item.id===q.id);
+  assert.equal(linkedQuote.converted_sale,sale.id);
+  assert.equal(linkedQuote.converted_sale_number,sale.number);
+  assert.match(await receiptText(db,2,'sale',sale.id),new RegExp(`COT-${String(q.id).padStart(6,'0')}`));
+  assert.equal((await get())[0].pending_count,1);
+  assert.deepEqual((await get({report:1,quote:q.id,product:'mart'})).map(l=>l.pending),[3]);
+  const dispatchReceipt=await deliveryReceipt(db,2,sale.delivery_id,false);
+  assert.match(dispatchReceipt,/PRODUCTO\s+CANTIDAD/);
+  assert.match(dispatchReceipt,/Martillo\s+2 und/);
+  assert.doesNotMatch(dispatchReceipt,/FACTURA PAGADA|Facturado:|Entregado antes:|Entregado ahora:|Pendiente:|Total factura:|\$/);
+  await run('receive',{product_id:p.id,qty:4,cost:3000});
+  const detail=await get({id:sale.id});
+  const delivery={sale_id:sale.id,version:detail.version,request_id:crypto.randomUUID(),
+    deliveries:{[detail.lines[0].id]:3}};
+  const results=await Promise.allSettled([run('hardware_deliver',delivery),run('hardware_deliver',delivery),
+    run('hardware_deliver',{...delivery,request_id:crypto.randomUUID()})]);
+  assert.equal(results.filter(r=>r.status==='rejected').length,1);
+  assert.match(String(results.find(r=>r.status==='rejected').reason),/despacho cambió/);
+  const committed=results.filter(r=>r.status==='fulfilled');
+  assert.equal(committed[0].value.id,committed[1].value.id);
+  assert.equal((await get({id:sale.id})).dispatch_status,'Entregada completamente');
+  assert.deepEqual(await get(),[]);
+  assert.equal(db.db.prepare('SELECT COUNT(*) n FROM sales').get().n,1);
+  assert.equal(db.db.prepare('SELECT COUNT(*) n FROM payments').get().n,1);
+  assert.equal(db.db.prepare('SELECT SUM(amount) n FROM payments').get().n,2500000);
+  assert.equal(db.db.prepare('SELECT SUM(qty) n FROM lots').get().n,1);
+  assert.equal((await get({receipt:sale.delivery_id})).lines[0].pending,3);
+  assert.equal((await get({receipt:committed[0].value.id})).lines[0].pending,0);
+});
+
+
+test('D1 conserva el cargo por datáfono y su configuración en ventas mixtas, reintentos y devoluciones',async()=>{
+  const db=new SQLiteD1();
+  const migrations=new URL('../cloudflare/migrations/',import.meta.url);
+  for(const file of readdirSync(migrations).sort())db.db.exec(readFileSync(new URL(file,migrations),'utf8'));
+  db.db.exec("INSERT INTO users(id,username,name,password,role) VALUES(1,'admin','Operador','test','admin')");
+  const user={id:1,name:'Operador',role:'admin'};
+  const run=(action,data,b=2)=>storeCommand(db,user,b,action,data);
+  const config=db.db.prepare('SELECT * FROM card_fee_settings WHERE business_id=2').get();
+  assert.equal(config.pass_through,0);
+  await assert.rejects(run('card_fee_settings',{...config,enabled:1,pass_through:1}),/condiciones/);
+  const first=(await run('card_fee_settings',{...config,enabled:1,pass_through:1,authorized:true})).id;
+  const p=await run('product',{sku:'CARD',name:'Producto tarjeta',unit:'und',price:2000});
+  const cash=await run('open_cash',{opening:10000});
+  await run('receive',{product_id:p.id,qty:6,cost:1000});
+  const fee=cardFee(200000,{...config,enabled:1,pass_through:1});
+  assert.equal(fee.gross,240100);assert.equal(fee.net,200039);
+  const payload={request_id:crypto.randomUUID(),lines:[{product_id:p.id,qty:2}],
+    payments:[{method:'Datáfono',amount:2000},{method:'Efectivo',amount:2000}],
+    card_fee:{setting_id:first,...fee}};
+  const sale=await run('sale',payload);
+  assert.equal((await run('sale',payload)).id,sale.id);
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS n FROM card_fee_transactions').get().n,1);
+  assert.equal(db.db.prepare('SELECT total FROM sales WHERE id=?').get(sale.id).total,400000);
+  const saleHtml=await receipt(db,2,'sale',sale.id),saleText=await receiptText(db,2,'sale',sale.id);
+  assert.match(saleHtml,/TOTAL VENTA\s+\$\s*4[.,]000/);
+  assert.match(saleHtml,/COMISIÓN<strong>\$\s*401/);
+  assert.doesNotMatch(saleHtml,/Total por datáfono/);
+  assert.match(saleText,/TOTAL VENTA\s+\$\s*4[.,]000/);
+  assert.match(saleText,/COMISIÓN\s+\$\s*401/);
+  assert.match(saleText,/TOTAL PAGADO\s+\$\s*4[.,]401/);
+  const refund={request_id:crypto.randomUUID(),sale_line_id:db.db.prepare('SELECT id FROM sale_lines WHERE sale_id=?').get(sale.id).id,
+    qty:1,method:'Datáfono',reason:'Devolución',restock:true};
+  const returned=await run('sale_return',refund);
+  assert.equal((await run('sale_return',refund)).id,returned.id);
+  assert.equal(db.db.prepare('SELECT gross FROM card_fee_transactions WHERE sale_id=?').get(sale.id).gross,240100);
+  const savedSale=(await salesHistory(db,user,2,today(),today())).sales.find(item=>item.id===sale.id);
+  assert.deepEqual({total:savedSale.total,cost:savedSale.cost,returned_total:savedSale.returned_total,returned_cost:savedSale.returned_cost},{total:400000,cost:200000,returned_total:200000,returned_cost:100000});
+  assert.equal((savedSale.total-savedSale.returned_total)-(savedSale.cost-savedSale.returned_cost),100000);
+  await assert.rejects(run('void_sale',{sale_id:sale.id,reason:'Duplicaría la devolución'}),/tiene devoluciones/);
+  await run('card_fee_settings',{...config,enabled:1,commission_bps:400,pass_through:0});
+  const pending={...payload,request_id:crypto.randomUUID(),_card_offline:true};
+  const synced=await run('sale',pending);
+  assert.equal((await run('sale',pending)).id,synced.id);
+  assert.equal(db.db.prepare('SELECT setting_id,gross FROM card_fee_transactions WHERE sale_id=?').get(synced.id).setting_id,first);
+  const a=db.db.prepare('SELECT id FROM card_fee_transactions WHERE sale_id=?').get(sale.id);
+  await run('card_fee_settle',{id:a.id,actual_net:195537,reference:'Liquidación de prueba'});
+  await assert.rejects(run('card_fee_settle',{id:a.id,actual_net:0,reference:'Otra empresa'},1),/no encontrada/);
+  const report=await cardReport(db,user,2,new URLSearchParams({start:today(),end:today()}));
+  assert.equal(report.summary.gross,480200);
+  assert.equal(report.summary.difference,195537-200039);
+  assert.equal(report.summary.refunds,200000);
+  const totals=await cardReport(db,user,2,new URLSearchParams({cash:cash.id}));
+  assert.equal(totals.surcharge,80200);
+  const closed=await run('close_cash',{counted:14000,card_counted:4800});
+  assert.equal(closed.difference,0);
+  assert.deepEqual(closed.card_count,{expected:480200,counted:480000,difference:-200});
+  assert.match(await receiptText(db,2,'cash',cash.id),/ARQUEO DE DATÁFONO/);
+  assert.match(await receiptText(db,2,'cash',cash.id),/VENTAS POR DATÁFONO/);
+  assert.match(await receiptText(db,2,'cash',cash.id),/Ventas netas por\s+datáfono/);
+});
+
+test('D1 registra una nota de devolución de ferretería con varias líneas',async()=>{
+  const db=new SQLiteD1();
+  const migrations=new URL('../cloudflare/migrations/',import.meta.url);
+  for(const file of readdirSync(migrations).sort())db.db.exec(readFileSync(new URL(file,migrations),'utf8'));
+  db.db.exec("INSERT INTO users(id,username,name,password,role) VALUES(1,'admin','Operador','test','admin')");
+  const user={id:1,name:'Operador',role:'admin'},run=(action,data)=>storeCommand(db,user,2,action,data);
+  await run('open_cash',{opening:200000});
+  const stocked=(await run('product',{sku:'DEV-STOCK',name:'Taladro',unit:'und',price:10000})).id;
+  const service=(await run('product',{sku:'DEV-SERVICE',name:'Transporte',unit:'und',price:5000,track_inventory:false})).id;
+  await run('receive',{product_id:stocked,qty:5,cost:6000});
+  const sale=await run('sale',{request_id:crypto.randomUUID(),lines:[{product_id:stocked,qty:2},{product_id:service,qty:1}],payments:[{method:'Efectivo',amount:25000}]});
+  const lines=db.db.prepare('SELECT id,product_id FROM sale_lines WHERE sale_id=? ORDER BY id').all(sale.id);
+  const request=crypto.randomUUID(),payload={sale_id:sale.id,request_id:request,method:'Efectivo',reason:'Cambio del cliente',lines:lines.map(line=>({sale_line_id:line.id,qty:1}))};
+  const note=await run('sale_return',payload);
+  assert.equal((await run('sale_return',payload)).id,note.id);
+  assert.deepEqual({...db.db.prepare('SELECT total,debt_reduction,refund_method FROM sales_returns WHERE id=?').get(note.id)},{total:1500000,debt_reduction:0,refund_method:'Efectivo'});
+  assert.equal(db.db.prepare('SELECT COUNT(*) n FROM sales_return_lines WHERE return_id=?').get(note.id).n,2);
+  assert.equal(db.db.prepare("SELECT SUM(amount) n FROM payments WHERE sale_id=? AND kind='Devolución'").get(sale.id).n,-1500000);
+  assert.equal(db.db.prepare('SELECT SUM(qty) n FROM lots WHERE product_id=?').get(stocked).n,4);
+  assert.equal(db.db.prepare("SELECT COUNT(*) n FROM stock_moves WHERE product_id=? AND kind='Devolución de venta'").get(service).n,0);
+  const noteText=await receiptText(db,2,'sale_return',note.id);
+  assert.match(noteText,/Nota de devolución/);assert.match(noteText,/Taladro/);assert.match(noteText,/Transporte/);assert.match(noteText,/Dinero devuelto/);
+});
+
+test('D1 descuenta la devolución Nequi del banco acumulado sin alterar la caja diaria',async()=>{
+  const db=new SQLiteD1();
+  const migrations=new URL('../cloudflare/migrations/',import.meta.url);
+  for(const file of readdirSync(migrations).sort())db.db.exec(readFileSync(new URL(file,migrations),'utf8'));
+  db.db.exec("INSERT INTO users(id,username,name,password,role) VALUES(1,'admin','Operador','test','admin')");
+  db.db.exec('INSERT INTO finance_permissions(user_id,business_id,can_view) VALUES(1,1,1)');
+  const user={id:1,name:'Operador',role:'admin',businesses:'[1,2]'},run=(action,data)=>storeCommand(db,user,1,action,data);
+  await run('open_cash',{opening:0});
+  const product=(await run('product',{sku:'DEV-NEQUI',name:'Producto Nequi',unit:'und',price:20000})).id;
+  await run('receive',{product_id:product,qty:2,cost:10000});
+  const sale=await run('sale',{request_id:crypto.randomUUID(),lines:[{product_id:product,qty:1}],payments:[{method:'Nequi',amount:20000}]});
+  const line=db.db.prepare('SELECT id FROM sale_lines WHERE sale_id=?').get(sale.id);
+  const request=crypto.randomUUID(),payload={sale_id:sale.id,sale_line_id:line.id,qty:1,method:'Nequi',reason:'Devolución desde ahorros',restock:true,request_id:request};
+  const note=await run('sale_return',payload);
+  assert.equal((await run('sale_return',payload)).id,note.id);
+  const cash=(await readState(db,user,1)).cash;
+  assert.deepEqual({sales:cash.nequi_sales,refunds:cash.nequi_refunds,net:cash.nequi_sales_net,total:cash.nequi_total},
+    {sales:2000000,refunds:0,net:2000000,total:2000000});
+  let movement=db.db.prepare("SELECT direction,amount,source_type,source_id FROM finance_movements WHERE request_id=?").get(`sale-return:${note.id}:nequi`);
+  assert.deepEqual({...movement},{direction:-1,amount:2000000,source_type:'sale_return',source_id:note.id});
+  const saved=(await salesHistory(db,user,1,today(),today())).sales.find(item=>item.id===sale.id);
+  assert.equal(saved.return_notes,`${note.id}:1`);
+  db.db.prepare("DELETE FROM finance_movements WHERE request_id=?").run(`sale-return:${note.id}:nequi`);
+  const repaired=await financeState(db,user,1);
+  assert.equal(repaired.bank.Nequi.refunds,2000000);
+  assert.equal(repaired.bank.Nequi.balance,-2000000);
+  assert.equal(repaired.movements.filter(item=>item.source_type==='sale_return').length,1);
+  assert.equal((await financeState(db,user,1)).movements.filter(item=>item.source_type==='sale_return').length,1);
+});
+
+test('D1 vende artículos sin control de inventario con precio y cantidad digitados',async()=>{
+  const db=new SQLiteD1();
+  const migrations=new URL('../cloudflare/migrations/',import.meta.url);
+  for(const file of readdirSync(migrations).sort())db.db.exec(readFileSync(new URL(file,migrations),'utf8'));
+  db.db.exec("INSERT INTO users(id,username,name,password,role) VALUES(1,'admin','Operador','test','admin')");
+  const user={id:1,name:'Operador',role:'admin'},run=(action,data,b=1)=>storeCommand(db,user,b,action,data);
+  const product=await run('product',{sku:'SERVICIO',name:'Servicio a medida',unit:'und',price:0,track_inventory:false});
+  await run('open_cash',{opening:0});
+  const sale=await run('sale',{request_id:crypto.randomUUID(),lines:[{product_id:product.id,qty:3,price:2500}],payments:[{method:'Efectivo',amount:7500}]});
+  assert.deepEqual({...db.db.prepare('SELECT qty,price,total,allocations FROM sale_lines WHERE sale_id=?').get(sale.id)},
+    {qty:3,price:250000,total:750000,allocations:'[]'});
+  assert.equal(db.db.prepare('SELECT COUNT(*) n FROM stock_moves WHERE product_id=?').get(product.id).n,0);
+  await assert.rejects(run('receive',{product_id:product.id,qty:1,cost:1000}),/no maneja inventario/);
+});
+
+test('D1 separa servicios de terceros, recaudos y pagos sin inventario ni utilidad propia',async()=>{
+  const db=new SQLiteD1();
+  const migrations=new URL('../cloudflare/migrations/',import.meta.url);
+  for(const file of readdirSync(migrations).sort())db.db.exec(readFileSync(new URL(file,migrations),'utf8'));
+  db.db.exec("INSERT INTO users(id,username,name,password,role,businesses) VALUES(1,'admin','Operador','test','admin','[1,2]')");
+  const user={id:1,name:'Operador',role:'admin',businesses:'[1,2]'},run=(action,data)=>storeCommand(db,user,1,action,data);
+  const quoteProduct=await storeCommand(db,user,2,'product',{sku:'FLETE-COT',name:'Flete cotizado',unit:'und',price:0,fixed_price:false,third_party:true});
+  const quote=await storeCommand(db,user,2,'quote',{valid_until:today(),lines:[{product_id:quoteProduct.id,qty:1,price:50000}]});
+  const quoted=JSON.parse(db.db.prepare('SELECT lines FROM quotes WHERE id=?').get(quote.id).lines)[0];
+  assert.deepEqual({third_party:quoted.third_party,track_inventory:quoted.track_inventory,fixed_price:quoted.fixed_price,total:quoted.total},{third_party:1,track_inventory:0,fixed_price:0,total:5000000});
+  const product=await run('product',{sku:'TERCERO',name:'Transporte de tercero',unit:'und',price:0,fixed_price:false,track_inventory:true,third_party:true});
+  const saved=db.db.prepare('SELECT track_inventory,fixed_price,third_party FROM products WHERE id=?').get(product.id);
+  assert.deepEqual({...saved},{track_inventory:0,fixed_price:0,third_party:1});
+  await run('open_cash',{opening:100000});
+  const sale=await run('sale',{request_id:crypto.randomUUID(),lines:[{product_id:product.id,qty:1,price:12000}],payments:[{method:'Efectivo',amount:12000}]});
+  const before=await readState(db,user,1,{details:true});
+  assert.equal(before.cash.total_invoiced,1200000);
+  assert.equal(before.cash.own_sales,0);
+  assert.equal(before.cash.third_party_services,1200000);
+  assert.equal(before.cash.real_profit,0);
+  assert.equal(before.third_party_pending[0].pending,1200000);
+  const request_id=crypto.randomUUID(),payload={request_id,sale_id:sale.id,beneficiary:'Transportador',amount:5000,method:'Efectivo',note:'Abono'};
+  const paid=await run('third_party_payment',payload),repeated=await run('third_party_payment',payload);
+  assert.equal(repeated.id,paid.id);
+  const after=await readState(db,user,1,{details:true});
+  assert.equal(after.cash.third_party_paid,500000);
+  assert.equal(after.cash.third_party_pending,700000);
+  assert.equal(after.cash.expected,10700000);
+  assert.equal(after.third_party_pending[0].pending,700000);
+  assert.equal(db.db.prepare('SELECT COUNT(*) n FROM stock_moves WHERE product_id=?').get(product.id).n,0);
+  assert.equal(db.db.prepare('SELECT COUNT(*) n FROM third_party_payments WHERE request_id=?').get(request_id).n,1);
+  assert.match(await receiptText(db,1,'sale',sale.id),/SERVICIO DE TERCERO/);
+  await assert.rejects(run('third_party_payment',{...payload,request_id:crypto.randomUUID(),amount:7001}),/supera el saldo/);
+  await assert.rejects(run('void_sale',{sale_id:sale.id,reason:'Intento inválido'}),/entregó dinero al tercero/);
 });

@@ -18,7 +18,7 @@ const colombiaDate=value=>new Intl.DateTimeFormat('en-CA',{timeZone:'America/Bog
 async function syncBankClosures(db,b){
  return transaction(db,async tx=>{const closes=await tx.rows(`SELECT calculated.*,x.id closure_id FROM (SELECT c.business_id,c.id cash_id,c.closed closed_at,COALESCE(c.closed_by,c.user_id) posted_by,
   COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.cash_id=c.id AND p.method='Efectivo' AND p.kind IN ('Venta','Devolución','Anulación')),0)+COALESCE((SELECT SUM(a.amount) FROM collections a WHERE a.business_id=c.business_id AND a.cash_id=c.id AND a.method='Efectivo'),0) efectivo,
-  COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.cash_id=c.id AND p.method='Nequi' AND p.kind IN ('Venta','Devolución','Anulación')),0)+COALESCE((SELECT SUM(a.amount) FROM collections a WHERE a.business_id=c.business_id AND a.cash_id=c.id AND a.method='Nequi'),0) nequi,
+  COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.cash_id=c.id AND p.method='Nequi' AND p.kind IN ('Venta','Anulación')),0)+COALESCE((SELECT SUM(a.amount) FROM collections a WHERE a.business_id=c.business_id AND a.cash_id=c.id AND a.method='Nequi'),0) nequi,
   COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.cash_id=c.id AND p.method='Bancolombia' AND p.kind IN ('Venta','Devolución','Anulación')),0)+COALESCE((SELECT SUM(a.amount) FROM collections a WHERE a.business_id=c.business_id AND a.cash_id=c.id AND a.method='Bancolombia'),0) bancolombia
   FROM cash_sessions c WHERE c.business_id=? AND c.closed IS NOT NULL) calculated
   LEFT JOIN finance_bank_closures x ON x.business_id=calculated.business_id AND x.cash_id=calculated.cash_id
@@ -29,9 +29,33 @@ async function syncBankClosures(db,b){
  });
 }
 
+async function syncNequiReturns(db,b){
+ return transaction(db,async tx=>{
+  const pending=await tx.rows(`SELECT r.id,r.number,r.created,r.user_id,s.number sale_number,
+    r.total-r.debt_reduction refund
+    FROM sales_returns r JOIN sales s ON s.id=r.sale_id
+    WHERE r.business_id=? AND r.refund_method='Nequi' AND r.total>r.debt_reduction
+      AND NOT EXISTS(SELECT 1 FROM finance_movements m
+        WHERE m.business_id=r.business_id AND m.request_id='sale-return:'||r.id||':nequi')
+    ORDER BY r.id`,[b]);
+  if(!pending.length)return;
+  const account=await tx.one("SELECT * FROM finance_accounts WHERE business_id=? AND name='Nequi' AND active=1",[b]);
+  check(account,'La cuenta financiera Nequi no está disponible');
+  let offset=0;
+  for(const item of pending){
+    await movement(tx,{id:item.user_id},b,{account_id:account.id,amount:item.refund,direction:-1,
+      kind:'Devolución a cliente',concept:`Nota de devolución ND-${String(item.number).padStart(6,'0')} · factura #${String(item.sale_number).padStart(6,'0')}`,
+      effective_date:colombiaDate(item.created),source_type:'sale_return',source_id:item.id,
+      request_id:`sale-return:${item.id}:nequi`,balance_offset:offset});
+    offset-=item.refund;
+  }
+ });
+}
+
 export async function financeState(db,u,b,start='2000-01-01',end='2999-12-31'){
  await financePermission(db,u,b,'view');date(start);date(end);check(start<=end,'Rango de fechas inválido');
  await syncBankClosures(db,b);
+ await syncNequiReturns(db,b);
  const [settings,accounts,invoices,invoicePayments,bankClosures,employees,payrolls,profits,beneficiaries,movements,reconciliations]=await Promise.all([
   one(db,'SELECT * FROM finance_settings WHERE business_id=?',[b]),
   rows(db,"SELECT a.*,a.opening_balance+COALESCE((SELECT SUM(m.direction*m.amount) FROM finance_movements m WHERE m.account_id=a.id AND m.status='confirmed'),0) balance FROM finance_accounts a WHERE a.business_id=? AND a.active=1 ORDER BY a.id",[b]),
@@ -48,7 +72,13 @@ export async function financeState(db,u,b,start='2000-01-01',end='2999-12-31'){
  for(const invoice of invoices)invoice.payments=invoicePayments.filter(item=>item.invoice_id===invoice.id);
  const invoicePending=invoices.reduce((n,x)=>n+Math.max(0,x.total-x.paid),0),payrollPending=payrolls.reduce((n,x)=>n+Math.max(0,x.net_total-x.paid),0);
  const reinvestmentAccrued=profits.reduce((n,x)=>n+x.reinvestment,0),reinvestmentUsed=(await one(db,"SELECT COALESCE(SUM(amount),0) n FROM finance_reinvestment_uses WHERE business_id=? AND status='confirmed'",[b])).n;
- const bankSales=await one(db,'SELECT COALESCE(SUM(efectivo),0) efectivo,COALESCE(SUM(nequi),0) nequi,COALESCE(SUM(bancolombia),0) bancolombia FROM finance_bank_closures WHERE business_id=?',[b]),bankSpent=new Map();for(const item of invoicePayments)bankSpent.set(item.account,(bankSpent.get(item.account)||0)+item.amount);const bank=Object.fromEntries(bankMethods.map(([method,column])=>[method,{sales:bankSales[column],spent:bankSpent.get(method)||0,balance:bankSales[column]-(bankSpent.get(method)||0)}])),invoiceExpenses=invoices.reduce((sum,item)=>sum+item.total,0),otherOutflows=(await one(db,"SELECT COALESCE(SUM(amount),0) n FROM finance_movements WHERE business_id=? AND direction=-1 AND status='confirmed' AND COALESCE(source_type,'') NOT IN ('invoice','transfer','cash_close')",[b])).n;bank.invoice_expenses=invoiceExpenses;bank.other_outflows=otherOutflows;bank.expenses=invoiceExpenses+otherOutflows;bank.total=bankMethods.reduce((sum,[method])=>sum+bank[method].balance,0);
+ const bankSales=await one(db,'SELECT COALESCE(SUM(efectivo),0) efectivo,COALESCE(SUM(nequi),0) nequi,COALESCE(SUM(bancolombia),0) bancolombia FROM finance_bank_closures WHERE business_id=?',[b]),bankSpent=new Map();
+ for(const item of invoicePayments)bankSpent.set(item.account,(bankSpent.get(item.account)||0)+item.amount);
+ const thirdSpent=new Map((await rows(db,"SELECT tp.method,COALESCE(SUM(tp.amount),0) amount FROM third_party_payments tp JOIN cash_sessions c ON c.id=tp.cash_id WHERE tp.business_id=? AND tp.status='confirmed' AND c.closed IS NOT NULL GROUP BY tp.method",[b])).map(item=>[item.method,item.amount]));
+ const bankRefunds=new Map((await rows(db,"SELECT a.name account,COALESCE(SUM(m.amount),0) amount FROM finance_accounts a LEFT JOIN finance_movements m ON m.account_id=a.id AND m.business_id=? AND m.source_type='sale_return' AND m.direction=-1 AND m.status='confirmed' WHERE a.business_id=? AND a.name IN ('Efectivo','Nequi','Bancolombia') GROUP BY a.id,a.name",[b,b])).map(item=>[item.account,item.amount]));
+ const bank=Object.fromEntries(bankMethods.map(([method,column])=>[method,{sales:bankSales[column],spent:bankSpent.get(method)||0,third_party_paid:thirdSpent.get(method)||0,refunds:bankRefunds.get(method)||0,balance:bankSales[column]-(bankSpent.get(method)||0)-(thirdSpent.get(method)||0)-(bankRefunds.get(method)||0)}]));
+ const invoiceExpenses=invoices.reduce((sum,item)=>sum+item.total,0),otherOutflows=(await one(db,"SELECT COALESCE(SUM(amount),0) n FROM finance_movements WHERE business_id=? AND direction=-1 AND status='confirmed' AND COALESCE(source_type,'') NOT IN ('invoice','transfer','cash_close','third_party','sale_return')",[b])).n;
+ bank.invoice_expenses=invoiceExpenses;bank.other_outflows=otherOutflows;bank.expenses=invoiceExpenses+otherOutflows;bank.third_party_paid=[...thirdSpent.values()].reduce((sum,value)=>sum+value,0);bank.refunds=[...bankRefunds.values()].reduce((sum,value)=>sum+value,0);bank.total=bankMethods.reduce((sum,[method])=>sum+bank[method].balance,0);
  const month=today().slice(0,7),monthly=movements.filter(x=>x.effective_date.startsWith(month)).reduce((a,x)=>(x.direction>0?a.income+=x.amount:a.expense+=x.amount,a),{income:0,expense:0});
  return {permission:await one(db,'SELECT * FROM finance_permissions WHERE user_id=? AND business_id=?',[u.id,b]),settings,accounts,invoices,bank,bank_closures:bankClosures,employees,payrolls,profits,beneficiaries,movements,reconciliations,summary:{total:accounts.reduce((n,x)=>n+x.balance,0),invoice_pending:invoicePending,payroll_pending:payrollPending,reinvestment_accrued:reinvestmentAccrued,reinvestment_used:reinvestmentUsed,reinvestment_available:reinvestmentAccrued-reinvestmentUsed,distribution_pending:profits.reduce((n,x)=>n+Math.max(0,x.available_distribution-x.distributed),0),...monthly}};
 }

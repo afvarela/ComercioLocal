@@ -31,6 +31,12 @@ export const initialPayments = (total, paymentMethods = methods) =>
     paymentMethods.map((m) => [m, m === "Efectivo" ? String(total / 100) : ""]),
   );
 
+export function selectSaleMethod(total, method, paymentMethods, depositAvailable = total) {
+  if (method === "Efectivo") return initialPayments(total,paymentMethods);
+  const amount = method === "Saldo a favor" ? Math.min(total,depositAvailable) : total;
+  return updatePayment(total,initialPayments(total,paymentMethods),method,String(amount / 100),paymentMethods);
+}
+
 export function keypadValue(current, key, replace = false) {
   if (key === "⌫") return String(current || "").slice(0, -1);
   const digits = String(current || "").replace(/\D/g, "");

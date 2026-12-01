@@ -35,3 +35,23 @@ export function matchesProductSearch(product, query) {
   );
   return terms.every((term) => text.includes(term));
 }
+
+export function mergeStableProductResults(visible = [], incoming = [], limit = 90) {
+  const key = (product) => String(product?.id ?? product?.sku ?? product?.barcode ?? "");
+  const fresh = new Map(incoming.map((product) => [key(product), product]));
+  const used = new Set();
+  const merged = [];
+  for (const product of visible) {
+    const productKey = key(product);
+    if (used.has(productKey)) continue;
+    merged.push(fresh.get(productKey) || product);
+    used.add(productKey);
+  }
+  for (const product of incoming) {
+    const productKey = key(product);
+    if (used.has(productKey)) continue;
+    merged.push(product);
+    used.add(productKey);
+  }
+  return merged.slice(0, limit);
+}

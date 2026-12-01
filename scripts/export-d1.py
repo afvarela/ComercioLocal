@@ -6,7 +6,7 @@ source = sqlite3.connect(ROOT / "data" / "comercio.sqlite3")
 source.row_factory = sqlite3.Row
 tables = [
     "businesses", "users", "products", "customers", "cash_sessions", "quotes",
-    "purchases", "lots", "sales", "sale_lines", "payments", "cash_moves",
+    "purchases", "lots", "sales", "sale_lines", "hardware_deliveries", "hardware_delivery_lines", "card_fee_settings", "card_fee_transactions", "card_cash_counts", "payments", "cash_moves",
     "stock_moves", "receivables", "receivable_moves", "purchase_lines",
     "purchase_returns", "purchase_return_lines", "sales_returns",
     "sales_return_lines", "audit", "email_queue", "document_emails",

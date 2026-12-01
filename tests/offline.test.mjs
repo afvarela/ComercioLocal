@@ -41,6 +41,49 @@ test("usa el estado local si Cloudflare D1 alcanza su limite diario", async () =
   });
 });
 
+test("un timeout 408 abre el estado local en vez de bloquear el portal", async () => {
+  storage.clear();
+  navigator.onLine = true;
+  localStorage.setItem("pos-offline-session-v1", "1");
+  localStorage.setItem("pos-api-cache-v2", JSON.stringify({
+    "1:/api/status": { setup: false, cloud: true, version: "3.6.2" },
+    "1:/api/state": { user: { id: 1, name: "Admin" }, products: [{ id: 9, name: "Arroz", available: 4, stock: 4 }] },
+  }));
+  Object.defineProperty(globalThis, "fetch", {
+    value: async () => new Response(JSON.stringify({ error: "La consulta expiró" }), {
+      status: 408,
+      headers: { "Content-Type": "application/json" },
+    }),
+    configurable: true,
+  });
+  const status = await api(1, "/api/status");
+  const state = await api(1, "/api/state");
+  assert.equal(status.setup, false);
+  assert.equal(state.degraded, true);
+  assert.equal(state.products[0].name, "Arroz");
+});
+
+test("un timeout 408 guarda una venta de forma segura para sincronizar", async () => {
+  storage.clear();
+  navigator.onLine = true;
+  localStorage.setItem("pos-api-cache-v2", JSON.stringify({
+    "1:/api/state": { products: [{ id: 3, name: "Aceite", unit: "und", available: 2, stock: 2 }], customers: [] },
+  }));
+  Object.defineProperty(globalThis, "fetch", {
+    value: async () => new Response(JSON.stringify({ error: "La operación expiró" }), {
+      status: 408,
+      headers: { "Content-Type": "application/json" },
+    }),
+    configurable: true,
+  });
+  const result = await api(1, "/api/command", {
+    action: "sale",
+    data: { request_id: "timeout-sale-123456", lines: [{ product_id: 3, qty: 1 }], payments: [], _offline: { total: 1000 } },
+  });
+  assert.equal(result.offline, true);
+  assert.equal(pendingSales()[0].requestId, "timeout-sale-123456");
+});
+
 test("una consulta D1 exitosa no falla cuando localStorage está lleno", async () => {
   storage.clear(); storage.failKey = "pos-api-cache-v2"; navigator.onLine = true;
   Object.defineProperty(globalThis, "fetch", {
@@ -403,4 +446,72 @@ test("no informa venta local exitosa si el navegador no logra guardar la cola", 
     /No fue posible guardar la operación de forma segura/,
   );
   storage.failKey = null;
+});
+
+test("las cotizaciones facturadas y los despachos de ferretería no entran en la cola offline", async () => {
+  const before = pendingSales().length;
+  await assert.rejects(api(2, "/api/command", {
+    action: "sale", data: { quote_id: 1, delivery_mode: "partial", request_id: "hardware-sale-offline-123" },
+  }));
+  await assert.rejects(api(2, "/api/command", {
+    action: "hardware_deliver", data: { sale_id: 1, version: 1, request_id: "hardware-delivery-offline-123" },
+  }));
+  assert.equal(pendingSales().length, before);
+});
+
+test("una venta por datáfono conserva su cálculo en la cola y al sincronizar", async () => {
+  storage.clear();
+  navigator.onLine=false;
+  localStorage.setItem("pos-offline-session-v1","1");
+  localStorage.setItem("pos-api-cache-v2", JSON.stringify({
+    "2:/api/state": { products:[{id:3,name:"Producto",unit:"und",stock:10,available:10}] },
+  }));
+  Object.defineProperty(globalThis,"fetch",{value:async()=>{throw new TypeError("offline");},configurable:true});
+  const { cardFee }=await import("../cloudflare/card-fees.mjs");
+  const settings={id:7,provider:"Bold",commission_bps:269,fixed:30000,withholding_bps:150,
+    vat_bps:0,other_bps:0,other_fixed:0,cover_withholding:1,cover_vat:0,enabled:1,pass_through:1};
+  const fee={...cardFee(200000,settings),setting_id:7,settings};
+  const data={action:"sale",data:{request_id:"card-fee-offline-12345",lines:[{product_id:3,qty:1}],
+    payments:[{method:"Datáfono",amount:2000}],card_fee:fee,_offline:{total:200000}}};
+  assert.equal((await api(2,"/api/command",data)).offline,true);
+  assert.equal((await api(2,"/api/command",data)).duplicate,true);
+  assert.deepEqual(pendingSales()[0].data.data.card_fee,fee);
+  navigator.onLine=true;
+  Object.defineProperty(globalThis,"fetch",{value:async(url,options)=>{
+    const sent=JSON.parse(options.body);
+    assert.equal(sent.data._card_offline,true);
+    assert.deepEqual(sent.data.card_fee,fee);
+    return new Response(JSON.stringify({ok:true,id:19,number:3}));
+  },configurable:true});
+  try {
+    assert.equal((await syncPendingSales()).synced,1);
+    assert.equal(pendingSales().length,0);
+    assert.deepEqual(savedLocalSale(2,data.data.request_id).data.data.card_fee,fee);
+  } finally {
+    navigator.onLine=false;
+    Object.defineProperty(globalThis,"fetch",{value:async()=>{throw new TypeError("offline");},configurable:true});
+  }
+});
+
+test("el recibo offline envía el cargo de datáfono a la impresora local", async () => {
+  const { printOfflineSale }=await import("../src/lib/printer.js");
+  const originalFetch=globalThis.fetch;
+  localStorage.setItem("comercio-pos-printer","Prueba POS");
+  let text;
+  Object.defineProperty(globalThis,"fetch",{value:async(url,options)=>{
+    assert.equal(url,"http://127.0.0.1:8768/print");
+    text=JSON.parse(options.body).text;
+    return new Response(JSON.stringify({ok:true}));
+  },configurable:true});
+  try {
+    await printOfflineSale({businessName:"Ferretería",requestId:"prueba-impresora",cart:[],total:200000,
+      payments:[{method:"Datáfono",amount:2000}],cardFee:{surcharge:40100,gross:240100}});
+    assert.match(text,/TOTAL VENTA[^\n]*2[.,]000/);
+    assert.match(text,/COMISIÓN[^\n]*401/);
+    assert.match(text,/TOTAL PAGADO[^\n]*2[.,]401/);
+    assert.doesNotMatch(text,/Total por datáfono/);
+  } finally {
+    localStorage.removeItem("comercio-pos-printer");
+    Object.defineProperty(globalThis,"fetch",{value:originalFetch,configurable:true});
+  }
 });

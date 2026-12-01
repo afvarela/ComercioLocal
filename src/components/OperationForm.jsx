@@ -1,3 +1,4 @@
+import { CardCashTotals } from "./CardFees.jsx";
 import React, { useState } from "react";
 import { Modal, Field, Select, MoneyField, Notice } from "./UI.jsx";
 import photoCredits from "../lib/photo-credits.json";
@@ -39,8 +40,11 @@ export default function OperationForm({
     b = businesses.find((item) => item.id === business);
   const [unit, setUnit] = useState(product.unit || "und");
   const [basis, setBasis] = useState(product.price_basis || 500);
+  const [trackInventory, setTrackInventory] = useState(product.track_inventory !== 0);
+  const [fixedPrice, setFixedPrice] = useState(product.fixed_price == null ? Number(product.price || 0) > 0 : product.fixed_price !== 0);
+  const [thirdParty, setThirdParty] = useState(product.third_party === 1);
   const [selectedProduct, setSelectedProduct] = useState(
-    type === "receive" ? "" : products[0]?.id || "",
+    type === "receive" ? "" : type === "initial_stock" ? products.find((item)=>item.track_inventory !== 0)?.id || "" : products[0]?.id || "",
   );
   const [receiveSearch, setReceiveSearch] = useState("");
   const [cashDecision, setCashDecision] = useState(config.forceAdjustment ? "adjust" : "");
@@ -51,10 +55,19 @@ export default function OperationForm({
   const selectedUnregisteredType = activeUnregisteredOptions.length
     ? activeUnregisteredOptions.find(option=>String(option.id)===selectedUnregisteredOption)?.name || ""
     : selectedUnregisteredOption;
-  const returnLines = config.sale?.lines ||
-    (safeHistory.sale_lines || []).filter((line) => Number(line.sale_id) === Number(id));
+  const returnLines = (config.sale?.lines ||
+    (safeHistory.sale_lines || []).filter((line) => Number(line.sale_id) === Number(id)))
+    .filter((line) => Number(line.qty || 0) > Number(line.returned_qty || 0));
   const [selectedSaleLine, setSelectedSaleLine] = useState(returnLines[0]?.id || "");
   const returnLine = returnLines.find((line) => Number(line.id) === Number(selectedSaleLine));
+  const [returnSelection, setReturnSelection] = useState({});
+  const returnAmount = (line, value) => {
+    const shown = Number(value || 0);
+    const scaled = ["m", "litro", "libra"].includes(line.unit) ? Math.round(shown * 1000) : shown;
+    const divisor = line.unit === "g" ? Number(line.price_basis || 1000) : ["m", "litro", "libra"].includes(line.unit) ? 1000 : 1;
+    return Math.round((scaled * Number(line.price || 0)) / divisor);
+  };
+  const returnNoteTotal = returnLines.reduce((sum, line) => sum + returnAmount(line, returnSelection[line.id]), 0);
   const receiving = products.find(
     (p) => p.id === Number(selectedProduct),
   );
@@ -200,10 +213,24 @@ export default function OperationForm({
           )}
           <MoneyField
             name="price"
-            label={`Precio final por ${base(unit, basis)}`}
+            label={`${fixedPrice ? "Precio fijo" : "Precio sugerido (puede ser $0)"} por ${base(unit, basis)}`}
             defaultValue={(product.price || 0) / 100}
           />
-          {business===2&&<small className="muted">Puede dejar el precio en $0. El sistema lo solicitará al cotizar o facturar.</small>}
+          <div className="field wide">
+            <label>Configuración comercial</label>
+            <label className="check"><input type="checkbox" name="fixed_price" checked={fixedPrice} onChange={(event)=>setFixedPrice(event.target.checked)} /> Precio de venta fijo</label>
+            <label className="check"><input type="checkbox" name="third_party" checked={thirdParty} onChange={(event)=>{setThirdParty(event.target.checked);if(event.target.checked)setTrackInventory(false);}} /> Servicio de terceros</label>
+            {!fixedPrice&&<small className="muted">El cajero deberá indicar el precio al cotizar o facturar.</small>}
+            {thirdParty&&<small className="muted">Se cobrará al cliente y entrará al medio de pago, pero no será ingreso ni utilidad propia.</small>}
+          </div>
+          <div className="field wide">
+            <label>Control de existencias</label>
+            <label className="check">
+              <input type="checkbox" name="no_inventory" checked={!trackInventory} disabled={thirdParty} onChange={(event)=>setTrackInventory(!event.target.checked)} />
+              Artículo no maneja inventario
+            </label>
+            {!trackInventory && <small className="muted">En el punto de venta se solicitarán el precio y la cantidad. Las ventas no exigirán ni descontarán existencias.</small>}
+          </div>
           {id && (
             <MoneyField
               name="current_cost"
@@ -211,18 +238,18 @@ export default function OperationForm({
               defaultValue={(product.current_cost || 0) / 100}
             />
           )}
-          <Field
+          {trackInventory && <Field
             name="min_stock"
             label={`Stock mínimo en ${unit}`}
             type="number"
             min="0"
             step={unit === "m" ? 0.001 : 1}
             defaultValue={qty(product.min_stock || 0, unit)}
-          />
-          <Field name="reorder_point" label={`Punto de pedido en ${unit}`} type="number" min="0" step={unit === "m" ? 0.001 : 1} defaultValue={qty(product.reorder_point || 0, unit)} />
-          <Field name="max_stock" label={`Existencia objetivo en ${unit}`} type="number" min="0" step={unit === "m" ? 0.001 : 1} defaultValue={qty(product.max_stock || 0, unit)} />
-          <Field name="lead_time_days" label="Tiempo de entrega del proveedor (días)" type="number" min="0" max="365" step="1" defaultValue={product.lead_time_days ?? 3} />
-          <div className="field">
+          />}
+          {trackInventory && <Field name="reorder_point" label={`Punto de pedido en ${unit}`} type="number" min="0" step={unit === "m" ? 0.001 : 1} defaultValue={qty(product.reorder_point || 0, unit)} />}
+          {trackInventory && <Field name="max_stock" label={`Existencia objetivo en ${unit}`} type="number" min="0" step={unit === "m" ? 0.001 : 1} defaultValue={qty(product.max_stock || 0, unit)} />}
+          {trackInventory && <Field name="lead_time_days" label="Tiempo de entrega del proveedor (días)" type="number" min="0" max="365" step="1" defaultValue={product.lead_time_days ?? 3} />}
+          {trackInventory && <div className="field">
             <label>Control de vencimiento</label>
             <label className="check">
               <input
@@ -232,7 +259,7 @@ export default function OperationForm({
               />
               Producto perecedero
             </label>
-          </div>
+          </div>}
           {id && (
             <div className="field">
               <label>Estado del producto</label>
@@ -264,7 +291,7 @@ export default function OperationForm({
             <input id="receive-product-search" autoFocus value={receiveSearch} onChange={(event) => setReceiveSearch(event.target.value)} placeholder="Escribe nombre, referencia o codigo de barras" autoComplete="off" />
             <input type="hidden" name="product_id" value={selectedProduct} />
             <div className="customer-results">
-              {state.products.filter((item) => normalize(`${item.name} ${item.sku} ${item.barcode || ""}`).includes(normalize(receiveSearch))).slice(0, 8).map((item) => <button type="button" key={item.id} className={Number(selectedProduct) === item.id ? "selected" : ""} onClick={() => { setSelectedProduct(String(item.id)); setReceiveSearch(item.name); }}><b>{item.name}</b><small>{item.sku} / existencia {stockLabel(item.available, item.unit)}</small></button>)}
+              {state.products.filter((item) => item.track_inventory !== 0 && normalize(`${item.name} ${item.sku} ${item.barcode || ""}`).includes(normalize(receiveSearch))).slice(0, 8).map((item) => <button type="button" key={item.id} className={Number(selectedProduct) === item.id ? "selected" : ""} onClick={() => { setSelectedProduct(String(item.id)); setReceiveSearch(item.name); }}><b>{item.name}</b><small>{item.sku} / existencia {stockLabel(item.available, item.unit)}</small></button>)}
             </div>
             {receiving && <div className="selected-customer">Seleccionado: <b>{receiving.name}</b></div>}
           </div>
@@ -301,7 +328,7 @@ export default function OperationForm({
             value={selectedProduct}
             onChange={(e) => setSelectedProduct(e.target.value)}
           >
-            {state.products.map((p) => (
+            {state.products.filter((p)=>p.track_inventory !== 0).map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name} · existencia actual: {stockLabel(p.available, p.unit)}
               </option>
@@ -369,9 +396,40 @@ export default function OperationForm({
       body = <><Select name="lot_id" label="Producto / lote">{state.lots.map((l)=><option key={l.id} value={l.id}>{l.name} · {l.code} · {stockLabel(l.qty,l.unit)}</option>)}</Select><Field name="supplier" label="Proveedor" /><Field name="qty" label="Cantidad" type="number" min="1" required /><MoneyField name="cost" label="Costo de referencia" defaultValue="0" /><Field name="reason" label="Motivo" required /><Field name="note" label="Observaciones" /></>;
       break;
     case "sale_return": {
-      title = "Devolución de cliente";
-      submit = "Registrar devolución";
-      body = returnLines.length ? <><Notice>Factura {saleNumber(config.sale || { number: 0 }, business)}. Selecciona el producto y la cantidad que regresó el cliente.</Notice><Select name="sale_line_id" label="Producto de la factura" value={selectedSaleLine} onChange={(e)=>setSelectedSaleLine(e.target.value)}>{returnLines.map((l)=>{const available=l.qty-(l.returned_qty||0);return <option key={l.id} value={l.id}>{l.name} · disponible para devolver: {qty(available,l.unit)} {l.unit}</option>;})}</Select><Field key={selectedSaleLine} name="qty" label={`Cantidad a devolver${returnLine ? ` (máximo ${qty(returnLine.qty-(returnLine.returned_qty||0),returnLine.unit)} ${returnLine.unit})` : ""}`} type="number" min={returnLine?.unit === "m" ? "0.001" : "1"} step={returnLine?.unit === "m" ? "0.001" : "1"} max={returnLine ? qty(returnLine.qty-(returnLine.returned_qty||0),returnLine.unit) : undefined} required /><Select name="method" label="Método de devolución">{methods.map((m)=><option key={m}>{m}</option>)}</Select><label className="check"><input type="checkbox" name="restock" value="1" defaultChecked /> Reingresar producto al inventario</label><Field name="reason" label="Motivo" required /><Field name="note" label="Estado del producto / observaciones" /></> : <Notice>Esta factura ya no tiene productos disponibles para devolver.</Notice>;
+      title = business === 2 ? "Nota de devolución" : "Devolución de cliente";
+      submit = business === 2 ? "Guardar nota de devolución" : "Registrar devolución";
+      if (business === 2) {
+        body = returnLines.length ? <>
+          <Notice>Factura {saleNumber(config.sale || { number: 0 }, business)}. Marca los artículos recibidos e indica la cantidad. Los artículos que manejan inventario regresarán automáticamente a sus lotes.</Notice>
+          <div className="return-note-lines">
+            <div className="return-note-head"><span>Devolver</span><span>Producto</span><span>Cantidad</span><span>Valor</span></div>
+            {returnLines.map((line) => {
+              const available = Number(line.qty || 0) - Number(line.returned_qty || 0);
+              const checked = Object.prototype.hasOwnProperty.call(returnSelection, line.id);
+              const displayedAvailable = qty(available, line.unit);
+              const step = ["m", "litro", "libra"].includes(line.unit) ? "0.001" : "1";
+              return <div className="return-note-row" key={line.id}>
+                <label className="check return-check"><input type="checkbox" checked={checked} onChange={(event) => setReturnSelection((current) => {
+                  const next = { ...current };
+                  if (event.target.checked) next[line.id] = displayedAvailable;
+                  else delete next[line.id];
+                  return next;
+                })} /><span className="sr-only">Devolver {line.name}</span></label>
+                <div><strong>{line.name}</strong><small>{line.track_inventory !== 0 ? "Reingresa al inventario" : "No maneja inventario"} · máximo {displayedAvailable} {line.unit}</small></div>
+                <input aria-label={`Cantidad a devolver de ${line.name}`} name={`return_qty_${line.id}`} type="number" min={step} step={step} max={displayedAvailable} disabled={!checked} value={checked ? returnSelection[line.id] : ""} onChange={(event) => setReturnSelection((current) => ({ ...current, [line.id]: event.target.value }))} required={checked} />
+                <strong className="return-note-value">{cop(returnAmount(line, returnSelection[line.id]))}</strong>
+              </div>;
+            })}
+          </div>
+          <div className="return-note-total"><span>Total a devolver</span><strong>{cop(returnNoteTotal)}</strong></div>
+          <Select name="method" label="Medio utilizado para devolver el dinero">{methods.map((m)=><option key={m}>{m}</option>)}</Select>
+          <p className="print-note">Este valor se registrará como salida del medio elegido y se descontará de las ventas de la caja actual.</p>
+          <Field name="reason" label="Razón de la devolución" required />
+          <Field name="note" label="Estado de los productos / observaciones" />
+        </> : <Notice>Esta factura ya no tiene productos disponibles para devolver.</Notice>;
+      } else {
+        body = returnLines.length ? <><Notice>Factura {saleNumber(config.sale || { number: 0 }, business)}. Selecciona el producto y la cantidad que regresó el cliente.</Notice><Select name="sale_line_id" label="Producto de la factura" value={selectedSaleLine} onChange={(e)=>setSelectedSaleLine(e.target.value)}>{returnLines.map((l)=>{const available=l.qty-(l.returned_qty||0);return <option key={l.id} value={l.id}>{l.name} · disponible para devolver: {qty(available,l.unit)} {l.unit}</option>;})}</Select><Field key={selectedSaleLine} name="qty" label={`Cantidad a devolver${returnLine ? ` (máximo ${qty(returnLine.qty-(returnLine.returned_qty||0),returnLine.unit)} ${returnLine.unit})` : ""}`} type="number" min={returnLine?.unit === "m" ? "0.001" : "1"} step={returnLine?.unit === "m" ? "0.001" : "1"} max={returnLine ? qty(returnLine.qty-(returnLine.returned_qty||0),returnLine.unit) : undefined} required /><Select name="method" label="Método de devolución">{methods.map((m)=><option key={m}>{m}</option>)}</Select><p className="print-note">Si usas datáfono, confirma la devolución en el proveedor. La devolución registra el valor comercial del producto. Las comisiones se concilian con la liquidación real.</p>{returnLine?.track_inventory!==0&&<label className="check"><input type="checkbox" name="restock" value="1" defaultChecked /> Reingresar producto al inventario</label>}<Field name="reason" label="Motivo" required /><Field name="note" label="Estado del producto / observaciones" /></> : <Notice>Esta factura ya no tiene productos disponibles para devolver.</Notice>;
+      }
       break;
     }
     case "customer":
@@ -417,6 +475,11 @@ export default function OperationForm({
           </p>
         </>
       );
+      break;
+    case "delete_customer":
+      title = "Eliminar cliente";
+      submit = "Eliminar cliente";
+      body = <Notice>Se retirará a <b>{customer.name}</b> del directorio y del punto de venta. Sus ventas y abonos históricos se conservarán. Esta acción solo se permite cuando no tiene saldo fiado ni depósitos pendientes.</Notice>;
       break;
     case "dairy_reservation":
       title = "Nueva reserva de leche o queso";
@@ -489,6 +552,21 @@ export default function OperationForm({
       title = id ? "Editar opción de producto no registrado" : "Nueva opción de producto no registrado";
       body = <><Field name="name" label="Nombre de la opción" defaultValue={unregisteredOption.name || ""} required />{id&&<label className="check"><input type="checkbox" name="active" value="1" defaultChecked={!!unregisteredOption.active}/> Opción activa y visible al vender</label>}</>;
       break;
+    case "third_party_payment": {
+      const pending = state.third_party_pending || [];
+      const selected = pending.find(item=>Number(item.sale_id)===Number(id)) || pending[0] || {};
+      title = "Entregar dinero a tercero";
+      submit = "Registrar entrega";
+      body = <>
+        <Notice info>Este movimiento reduce el medio de pago seleccionado y el saldo por entregar. No se registra como gasto operativo ni afecta la utilidad.</Notice>
+        <Select name="sale_id" label="Factura relacionada" defaultValue={selected.sale_id || ""} required>{pending.map(item=><option key={item.sale_id} value={item.sale_id}>#{String(item.number).padStart(6,"0")} · {item.customer} · pendiente {cop(item.pending)}</option>)}</Select>
+        <Field name="beneficiary" label="Proveedor o beneficiario" required autoFocus />
+        <MoneyField name="amount" label="Valor entregado" defaultValue={Number(selected.pending || 0)/100} />
+        <Select name="method" label="Medio de pago">{methods.map(method=><option key={method}>{method}</option>)}</Select>
+        <Field name="note" label="Observaciones / soporte" />
+      </>;
+      break;
+    }
     case "cash_move":
       title = "Entrada o retiro de efectivo";
       body = (
@@ -533,8 +611,9 @@ export default function OperationForm({
             Efectivo esperado sin base: <b>{cop(state.cash?.expected_without_opening || 0)}</b>.<br />
             Base de apertura: <b>{cop(state.cash?.opening || 0)}</b>.<br />
             Total a contar en caja: <b>{cop(state.cash?.expected_total ?? state.cash?.expected)}</b>.
-            Cuenta billetes y monedas; Nequi y fiados no se suman al efectivo.
+            Cuenta billetes y monedas; Nequi, datáfono y fiados no se suman al efectivo.
           </Notice>
+          <CardCashTotals business={business} cashId={state.cash?.id} countEntry />
           <MoneyField
             name="counted"
             label="Efectivo contado físicamente"
@@ -820,10 +899,12 @@ export default function OperationForm({
       body = (
         <>
           <Notice>
-            Se devolverán todos los productos a sus lotes originales y se
+            Se devolverán las cantidades entregadas a sus lotes originales y se
             registrarán los reversos. Realiza también la devolución del dinero.
-            Solo aplica a ventas sin abonos de la caja abierta.
+            Solo aplica a ventas sin abonos de la caja abierta. Si hubo cobro por datáfono, verifica su reversión con el proveedor y concilia el valor real en Reportes.
           </Notice>
+          {business === 2 && <label className="check"><input name="materials_returned" type="checkbox" />
+            Confirmo que recibí de vuelta todo el material ya entregado de esta cotización facturada</label>}
           <Field name="reason" label="Motivo de la anulación" required />
         </>
       );

@@ -19,7 +19,12 @@ function persistQueue(queue) {
   }
 }
 const cacheKey = (business, path) => `${business}:${path}`;
+const isServerOnlyPath = path => ["/api/hardware-deliveries", "/api/card-fees"].includes(path.split("?")[0]);
 const isStatePath = path => path.split("?")[0] === "/api/state";
+const isTransientFailure = error => !error?.status || [408, 429, 502, 503, 504].includes(Number(error.status));
+const timeoutMessage = path => path.startsWith("/api/history?") || path.startsWith("/api/stock-moves?")
+  ? "La consulta tardó más de 15 segundos. Reduce el rango de fechas o escribe un producto para precisar la búsqueda."
+  : "Cloudflare está tardando en responder. Se usarán los datos guardados en este equipo mientras se recupera la conexión.";
 function compactForCache(path, value) {
   if (!value || typeof value !== "object") return value;
   const copy = structuredClone(value);
@@ -48,7 +53,7 @@ function rememberResponse(business, path, result) {
 const offlineAction = (path, data) => path === "/api/command" ? data?.action : path === "/api/logistics-command" && data?.action === "status" ? "logistics_status" : "";
 const isOfflineSale = (path, data) => offlineAction(path, data) === "sale" && data?.data?.request_id;
 const isOfflineCustomer = (path, data) => offlineAction(path, data) === "customer" && !data?.data?.id && data?.data?.request_id;
-const isOfflineOperation = (path, data) => ["sale", "open_cash", "logistics_status", "deposit_create", "deposit_return", "correct_collection_method"].includes(offlineAction(path, data)) || isOfflineCustomer(path, data);
+const isOfflineOperation = (path, data) => (offlineAction(path, data) === "sale" && !data?.data?.quote_id) || ["open_cash", "logistics_status", "deposit_create", "deposit_return", "correct_collection_method"].includes(offlineAction(path, data)) || isOfflineCustomer(path, data);
 export const pendingSales = () => read(QUEUE, []);
 const recentlySyncedSales = () => read(SYNCED_SALES, []);
 export const savedLocalSale = (business, requestId) =>
@@ -406,7 +411,7 @@ async function request(business, path, data) {
       });
     } catch (error) {
       if (error?.name === "AbortError") {
-        const timeoutError = Error("La consulta tardó más de 15 segundos. Reduce el rango de fechas o escribe un producto para precisar la búsqueda.");
+        const timeoutError = Error(timeoutMessage(path));
         timeoutError.status = 408;
         throw timeoutError;
       }
@@ -441,12 +446,12 @@ export async function api(business, path, data) {
   }
   try {
     const result = await request(business, path, data);
-    if (isOfflineSale(path, data)) {
+    if (isOfflineSale(path, data) && !data.data.quote_id) {
       try { rememberSavedSale(business, path, data, result); } catch { /* D1 ya confirmó la venta; no se fuerza un reintento duplicado. */ }
     }
     if (path === "/api/login" && data) await saveOfflineLogin(data);
     if (path === "/api/logout") localStorage.removeItem(LOCAL_SESSION);
-    if (data === undefined) {
+    if (data === undefined && !isServerOnlyPath(path)) {
       rememberResponse(business, path, result);
       if (isStatePath(path)) localStorage.setItem(LOCAL_SESSION, "1");
     }
@@ -457,8 +462,8 @@ export async function api(business, path, data) {
       localStorage.removeItem(LOCAL_SESSION);
       return { ok: true, offline: true };
     }
-    if (isOfflineOperation(path, data) && (!navigator.onLine || !error.status || error.status === 503)) return enqueueOperation(business, path, data, error.message);
-    if (data === undefined && (!navigator.onLine || !error.status || error.status === 503)) {
+    if (isOfflineOperation(path, data) && (!navigator.onLine || isTransientFailure(error))) return enqueueOperation(business, path, data, error.message);
+    if (data === undefined && !isServerOnlyPath(path) && (!navigator.onLine || isTransientFailure(error))) {
       const cached = latestCached(read(CACHE, {}), business, path);
       if (cached !== undefined) {
         if (isStatePath(path) && localStorage.getItem(LOCAL_SESSION) !== "1") {
@@ -466,7 +471,7 @@ export async function api(business, path, data) {
           denied.status = 401;
           throw denied;
         }
-        if (isStatePath(path)) return { ...projectOfflineState(cached, business), degraded: error.status === 503 };
+        if (isStatePath(path)) return { ...projectOfflineState(cached, business), degraded: true };
         if (path.startsWith("/api/history?")) return projectedHistory(cached, business, path);
         return cached;
       }
@@ -507,7 +512,10 @@ export async function syncPendingSales() {
   for (let index = 0; index < queue.length; index += 1) {
     const item = queue[index];
     try {
-      const result = await request(item.business, item.path, item.data);
+      const payload = item.action === "sale"
+        ? { ...item.data, data: { ...item.data.data, _card_offline: true } }
+        : item.data;
+      const result = await request(item.business, item.path, payload);
       if (item.action === "sale") {
         rememberSavedSale(item.business, item.path, item.data, result, item);
       }

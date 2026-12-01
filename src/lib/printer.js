@@ -107,14 +107,18 @@ export async function printLabels(business, html) {
     return callLabelAgent({method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({printer,pages})});
   }finally{URL.revokeObjectURL(source);frame.remove()}
 }
-export async function printOfflineSale({ businessName, requestId, cart, payments, total, cashReceived = 0, change = 0 }) {
+export async function printOfflineSale({ businessName, requestId, cart, payments, total, cardFee, cashReceived = 0, change = 0 }) {
   const printer = selectedPrinter();
   if (!printer) throw Error("No hay una impresora de recibos configurada en este equipo");
   const lines = [
     "COMERCIO LOCAL", businessName, "VENTA PENDIENTE DE SINCRONIZAR",
     new Date().toLocaleString("es-CO"), `Referencia: ${requestId}`, "--------------------------------",
     ...cart.flatMap((item) => [item.name, ...(item.note ? [`Nota: ${item.note}`] : []), `${qty(item.qty, item.unit)} ${item.unit}  ${cop(lineTotal(item))}`]),
-    "--------------------------------", `TOTAL: ${cop(total)}`,
+    "--------------------------------", `TOTAL VENTA: ${cop(total)}`,
+    ...(cardFee?.surcharge ? [
+      `COMISIÓN: ${cop(cardFee.surcharge)}`,
+      `TOTAL PAGADO: ${cop(Math.min(total,payments.reduce((sum,p)=>sum+Math.round(Number(p.amount||0)*100),0))+cardFee.surcharge)}`,
+    ] : []),
     ...payments.filter((p) => Number(p.amount) > 0).map((p) => `${p.method}: ${cop(Math.round(Number(p.amount) * 100))}`),
     ...(Number(cashReceived) > 0 ? [`Efectivo recibido: ${cop(Number(cashReceived))}`] : []),
     ...(Number(change) > 0 ? [`Cambio: ${cop(Number(change))}`] : []),

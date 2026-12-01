@@ -50,7 +50,7 @@ $SchemaText = [IO.File]::ReadAllText((Join-Path $Project 'schema.sql'))
 $BackupTables = [regex]::Matches($SchemaText, '(?im)^\s*CREATE TABLE IF NOT EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)') |
   ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 if (-not $BackupTables.Count) { throw 'No se encontraron tablas reales para respaldar D1.' }
-$PendingMigrationTables = @('cash_nequi_reviews', 'payment_corrections', 'customer_deposits', 'deposit_returns', 'deposit_applications')
+$PendingMigrationTables = @('cash_nequi_reviews', 'payment_corrections', 'customer_deposits', 'deposit_returns', 'deposit_applications', 'hardware_deliveries', 'hardware_delivery_lines', 'card_fee_settings', 'card_fee_transactions', 'card_cash_counts')
 $PreMigrationTables = @($BackupTables | Where-Object { $_ -notin $PendingMigrationTables })
 $BackupArguments = @('d1', 'export', 'comercio-local', '--remote', '--output', $D1Backup, '--config', 'cloudflare/wrangler.jsonc')
 foreach ($Table in $PreMigrationTables) { $BackupArguments += @('--table', $Table) }
@@ -85,19 +85,30 @@ if (-not (Test-Path $ImagesMarker)) {
 
 Write-Host '6/7 Publicando Worker y archivos web...'
 function Publish-Worker {
-  $previousErrorAction = $ErrorActionPreference
-  $ErrorActionPreference = 'Continue'
-  try {
-    $output = & $Node $Wrangler deploy --config cloudflare/wrangler.jsonc 2>&1
-    $exitCode = $LASTEXITCODE
-  } finally {
-    $ErrorActionPreference = $previousErrorAction
+  param([int]$MaxAttempts = 4)
+  for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
+    Write-Host "Intento de publicacion con Wrangler $Attempt de $MaxAttempts..."
+    $previousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      $output = & $Node $Wrangler deploy --config cloudflare/wrangler.jsonc 2>&1
+      $exitCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $previousErrorAction
+    }
+    $output | ForEach-Object { Write-Host $_ }
+    if ($exitCode -eq 0) {
+      $match = [regex]::Match(($output | Out-String), 'https://[A-Za-z0-9.-]+\.workers\.dev')
+      if (-not $match.Success) { throw 'Cloudflare no devolvio una URL publica para verificar.' }
+      return $match.Value
+    }
+    if ($Attempt -lt $MaxAttempts) {
+      $DelaySeconds = [Math]::Min(40, 10 * [Math]::Pow(2, $Attempt - 1))
+      Write-Host "Cloudflare no acepto la publicacion. Reintentando en $DelaySeconds segundos..." -ForegroundColor Yellow
+      Start-Sleep -Seconds $DelaySeconds
+    }
   }
-  $output | ForEach-Object { Write-Host $_ }
-  if ($exitCode -ne 0) { throw "Wrangler termino con codigo $exitCode durante la publicacion." }
-  $match = [regex]::Match(($output | Out-String), 'https://[A-Za-z0-9.-]+\.workers\.dev')
-  if (-not $match.Success) { throw 'Cloudflare no devolvio una URL publica para verificar.' }
-  return $match.Value
+  throw "Wrangler termino con codigo $exitCode despues de $MaxAttempts intentos de publicacion."
 }
 function Publish-Direct {
   Write-Host 'Wrangler no pudo publicar. Se usara el publicador directo de Cloudflare...' -ForegroundColor Yellow
@@ -114,11 +125,11 @@ try {
 }
 
 Write-Host '7/7 Verificando la aplicacion publicada...'
-& $Node (Join-Path $Project 'scripts\check-deployment.mjs') $PublicUrl '3.6.0'
+& $Node (Join-Path $Project 'scripts\check-deployment.mjs') $PublicUrl '3.6.2'
 if ($LASTEXITCODE -ne 0) {
   Write-Host 'Cloudflare sigue respondiendo con la version anterior. Se repetira el despliegue del Worker...' -ForegroundColor Yellow
   $PublicUrl = Publish-Worker
-  & $Node (Join-Path $Project 'scripts\check-deployment.mjs') $PublicUrl '3.6.0'
+  & $Node (Join-Path $Project 'scripts\check-deployment.mjs') $PublicUrl '3.6.2'
   if ($LASTEXITCODE -ne 0) { throw "La aplicacion publicada en $PublicUrl no paso la verificacion despues de dos despliegues." }
 }
 [IO.File]::WriteAllText((Join-Path $Project 'cloudflare\deployment-url.txt'), $PublicUrl, [Text.UTF8Encoding]::new($false))

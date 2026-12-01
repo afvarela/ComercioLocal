@@ -23,6 +23,143 @@ class CommerceTests(unittest.TestCase):
         return self.run_cmd('receive',{'product_id':p,'code':uuid.uuid4().hex,'supplier':'Proveedor','qty':qty,'cost':cost,'expires':expiry},b)['id']
     def sale(self,p,qty=1,pay=5000,**extra):
         return self.run_cmd('sale',{'request_id':uuid.uuid4().hex,'lines':[{'product_id':p,'qty':qty}],'payments':[{'method':'Efectivo','amount':pay}],**extra})
+    def test_card_fee_sale_closure_refund_and_settings_history(self):
+        from card_fees import calculate, totals
+
+        p = self.product(price=2000)
+        self.lot(p, 5)
+        setting = dict(self.store.state(self.u,1)['card_fee_settings'],enabled=1,pass_through=1,authorized=True)
+        first = self.run_cmd('card_fee_settings',setting)['id']
+        self.assertFalse(self.store.state(self.u,2)['card_fee_settings']['pass_through'])
+        fee = calculate(200000, setting)
+        self.assertEqual((fee['gross'],fee['net']), (240100,200039))
+        payload = {'request_id':uuid.uuid4().hex,'lines':[{'product_id':p,'qty':2}],
+                   'payments':[{'method':'Datáfono','amount':2000},{'method':'Efectivo','amount':2000}],
+                   'card_fee':dict(fee,setting_id=first)}
+        sale = self.run_cmd('sale',payload)
+        self.assertEqual(self.run_cmd('sale',payload)['id'],sale['id'])
+        receipt_html=self.store.receipt(1,'sale',sale['id']); receipt_text=self.store.receipt_text(1,'sale',sale['id'])
+        self.assertIn('TOTAL VENTA $ 4,000',receipt_html)
+        self.assertIn('COMISIÓN',receipt_html); self.assertNotIn('Total por datáfono',receipt_html)
+        self.assertIn('TOTAL VENTA',receipt_text); self.assertIn('COMISIÓN',receipt_text)
+        self.assertIn('TOTAL PAGADO',receipt_text)
+        self.run_cmd('card_fee_settings',dict(setting,pass_through=0))
+        with self.assertRaisesRegex(ValueError,'Actualice'):
+            self.run_cmd('sale',dict(payload,request_id=uuid.uuid4().hex))
+        synced = self.run_cmd('sale',dict(payload,request_id=uuid.uuid4().hex,_card_offline=True))
+        self.run_cmd('void_sale',{'sale_id':synced['id'],'reason':'Anulación de prueba'})
+        cash = self.store.state(self.u,1)['cash']
+        self.assertEqual(cash['expected'],10200000)
+        self.assertEqual(cash['card_sales_net'],200000)
+        self.assertEqual(cash['collected_sales_total'],400000)
+        with self.store.connect() as db:
+            history=self.store.rows(db,'SELECT * FROM card_fee_transactions ORDER BY id')
+            self.assertEqual([(x['setting_id'],x['gross']) for x in history],[(first,240100),(first,240100)])
+            summary=totals(self.store,db,1,cash=cash['id'])
+            self.assertEqual((summary['gross'],summary['refunds'],summary['surcharge']),(480200,200000,80200))
+        closed=self.run_cmd('close_cash',{'counted':102000,'card_counted':4803})
+        self.assertEqual(closed['card_count'],{'expected':480200,'counted':480300,'difference':100})
+        self.assertEqual(closed['difference'],0)
+        self.assertIn('ARQUEO DE DATÁFONO',self.store.receipt_text(1,'cash',cash['id']))
+        self.assertIn('Comisiones financieras',self.store.receipt(1,'cash',cash['id']))
+        self.assertIn('VENTAS POR DATÁFONO',self.store.receipt_text(1,'cash',cash['id']))
+        self.assertIn('Ventas netas datafono',self.store.receipt_text(1,'cash',cash['id']))
+
+    def test_product_without_inventory_asks_price_and_never_moves_stock(self):
+        product = self.run_cmd('product', {
+            'sku': uuid.uuid4().hex, 'name': 'Servicio a medida', 'unit': 'und',
+            'price': 0, 'track_inventory': False, 'fixed_price': False,
+        })['id']
+        saved = next(item for item in self.store.state(self.u, 1)['products'] if item['id'] == product)
+        self.assertEqual(saved['track_inventory'], 0)
+        sale = self.run_cmd('sale', {
+            'request_id': uuid.uuid4().hex,
+            'lines': [{'product_id': product, 'qty': 3, 'price': 2500}],
+            'payments': [{'method': 'Efectivo', 'amount': 7500}],
+        })
+        with self.store.connect() as db:
+            line = self.store.one(db, 'SELECT qty,price,total,allocations FROM sale_lines WHERE sale_id=?', (sale['id'],))
+            self.assertEqual((line['qty'], line['price'], line['total'], line['allocations']), (3, 250000, 750000, '[]'))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM stock_moves WHERE product_id=?', (product,)).fetchone()[0], 0)
+        with self.assertRaisesRegex(ValueError, 'no maneja inventario'):
+            self.run_cmd('receive', {'product_id': product, 'qty': 1, 'cost': 1000})
+
+    def test_third_party_service_sale_and_payout_are_separate_and_idempotent(self):
+        quote_product = self.run_cmd('product', {
+            'sku': uuid.uuid4().hex, 'name': 'Flete cotizado', 'unit': 'und',
+            'price': 0, 'fixed_price': False, 'third_party': True,
+        }, 2)['id']
+        quote = self.run_cmd('quote', {
+            'valid_until': today(), 'lines': [{'product_id': quote_product, 'qty': 1, 'price': 50000}],
+        }, 2)
+        with self.store.connect() as db:
+            quoted = json.loads(db.execute('SELECT lines FROM quotes WHERE id=?', (quote['id'],)).fetchone()['lines'])[0]
+            self.assertEqual((quoted['third_party'], quoted['track_inventory'], quoted['fixed_price'], quoted['total']), (1, 0, 0, 5000000))
+
+        product = self.run_cmd('product', {
+            'sku': uuid.uuid4().hex, 'name': 'Transporte de tercero', 'unit': 'und',
+            'price': 0, 'track_inventory': True, 'fixed_price': False,
+            'third_party': True,
+        })['id']
+        saved = next(item for item in self.store.state(self.u, 1)['products'] if item['id'] == product)
+        self.assertEqual((saved['track_inventory'], saved['fixed_price'], saved['third_party']), (0, 0, 1))
+
+        sale = self.run_cmd('sale', {
+            'request_id': uuid.uuid4().hex,
+            'lines': [{'product_id': product, 'qty': 1, 'price': 12000}],
+            'payments': [{'method': 'Efectivo', 'amount': 12000}],
+        })
+        state = self.store.state(self.u, 1)
+        self.assertEqual(state['cash']['total_invoiced'], 1200000)
+        self.assertEqual(state['cash']['own_sales'], 0)
+        self.assertEqual(state['cash']['third_party_services'], 1200000)
+        self.assertEqual(state['cash']['third_party_pending'], 1200000)
+        self.assertEqual(state['cash']['real_profit'], 0)
+        self.assertEqual(state['third_party_pending'][0]['sale_id'], sale['id'])
+
+        request_id = uuid.uuid4().hex
+        payment = {
+            'request_id': request_id, 'sale_id': sale['id'], 'beneficiary': 'Transportador',
+            'amount': 5000, 'method': 'Efectivo', 'note': 'Abono parcial',
+        }
+        first = self.run_cmd('third_party_payment', payment)
+        repeated = self.run_cmd('third_party_payment', payment)
+        self.assertEqual(first['id'], repeated['id'])
+        self.assertEqual(first['pending'], 700000)
+        after = self.store.state(self.u, 1)
+        self.assertEqual(after['cash']['third_party_paid'], 500000)
+        self.assertEqual(after['cash']['third_party_pending'], 700000)
+        self.assertEqual(after['cash']['expected'], 10700000)
+        self.assertEqual(after['third_party_pending'][0]['pending'], 700000)
+
+        with self.store.connect() as db:
+            line = self.store.one(db, 'SELECT third_party,cost,allocations FROM sale_lines WHERE sale_id=?', (sale['id'],))
+            self.assertEqual((line['third_party'], line['cost'], line['allocations']), (1, 0, '[]'))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM stock_moves WHERE product_id=?', (product,)).fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM third_party_payments WHERE request_id=?', (request_id,)).fetchone()[0], 1)
+        self.assertIn('SERVICIO DE TERCERO', self.store.receipt_text(1, 'sale', sale['id']))
+        with self.assertRaisesRegex(ValueError, 'supera el saldo'):
+            self.run_cmd('third_party_payment', {
+                **payment, 'request_id': uuid.uuid4().hex, 'amount': 7001,
+            })
+        with self.assertRaisesRegex(ValueError, 'entregó dinero al tercero'):
+            self.run_cmd('void_sale', {'sale_id': sale['id'], 'reason': 'Intento inválido'})
+
+    def test_sales_history_real_profit_uses_historical_cost_and_returns(self):
+        product = self.product('Producto rentable', price=5000)
+        self.lot(product, qty=4, cost=3000)
+        sale = self.sale(product, qty=2, pay=10000)
+        with self.store.connect() as db:
+            line = self.store.one(db, 'SELECT id FROM sale_lines WHERE sale_id=?', (sale['id'],))
+        self.run_cmd('sale_return', {
+            'request_id': uuid.uuid4().hex, 'sale_line_id': line['id'], 'qty': 1,
+            'method': 'Nequi', 'reason': 'Devolución de prueba', 'restock': True,
+        })
+        saved = self.store.history(self.u, 1, today(), today())['sales'][0]
+        self.assertEqual((saved['total'], saved['cost']), (1000000, 600000))
+        self.assertEqual((saved['returned_total'], saved['returned_cost']), (500000, 300000))
+        self.assertEqual((saved['total']-saved['returned_total'])-(saved['cost']-saved['returned_cost']), 200000)
+
     def test_split_payment_change_and_cash(self):
         p=self.product();self.lot(p)
         r=self.sale(p,qty=2,payments=[{'method':'Nequi','amount':4000},{'method':'Efectivo','amount':10000}])
@@ -182,6 +319,117 @@ class CommerceTests(unittest.TestCase):
         with self.store.connect() as db:
             self.assertTrue(db.execute('SELECT sku FROM products WHERE id=?',(product,)).fetchone()['sku'].startswith('AUTO-1-'))
             self.assertEqual(db.execute('SELECT debt FROM sales WHERE id=?',(sale['id'],)).fetchone()['debt'],500000)
+
+    def test_customer_can_only_be_deleted_without_debt_and_history_is_preserved(self):
+        product=self.product('Producto fiado'); self.lot(product,2)
+        customer=self.run_cmd('customer',{'name':'Cliente eliminable','document':'12345'})['id']
+        sale=self.sale(product,1,0,customer_id=customer,allow_credit=True,due=(date.today()+timedelta(days=10)).isoformat())
+        with self.assertRaisesRegex(ValueError,'saldo fiado pendiente'):
+            self.run_cmd('delete_customer',{'customer_id':customer})
+        self.run_cmd('customer_payment',{'customer_id':customer,'pay_all':True,'amount':0,'method':'Efectivo','request_id':uuid.uuid4().hex})
+        deleted=self.run_cmd('delete_customer',{'customer_id':customer})
+        self.assertTrue(deleted['deleted'])
+        self.assertFalse(any(item['id']==customer for item in self.store.state(self.u,1)['customers']))
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT active FROM customers WHERE id=?',(customer,)).fetchone()['active'],0)
+            self.assertEqual(db.execute('SELECT customer_id FROM sales WHERE id=?',(sale['id'],)).fetchone()['customer_id'],customer)
+            self.assertEqual(db.execute('SELECT COUNT(*) n FROM collections WHERE customer_id=?',(customer,)).fetchone()['n'],1)
+
+    def test_customer_with_available_deposit_cannot_be_deleted(self):
+        customer=self.run_cmd('customer',{'name':'Cliente con depósito'})['id']
+        self.run_cmd('deposit_create',{'customer_id':customer,'amount':5000,'method':'Nequi','description':'Compra futura','request_id':uuid.uuid4().hex})
+        with self.assertRaisesRegex(ValueError,'saldo a favor pendiente'):
+            self.run_cmd('delete_customer',{'customer_id':customer})
+    def test_hardware_partial_delivery_is_atomic_and_preserves_cash(self):
+        import hardware_deliveries as dispatch
+
+        def get(**params):
+            return dispatch.query(self.store, 2, {k: [str(v)] for k, v in params.items()})
+
+        p = self.product('Manguera', unit='m', price=1000, b=2)
+        other = self.product('Tornillo', price=300, b=2)
+        self.lot(p, 1.5, 400, b=2)
+        quote = self.run_cmd('quote', {'valid_until': today(),
+            'lines': [{'product_id': p, 'qty': 2.5}, {'product_id': other, 'qty': 2}]}, 2)
+        self.run_cmd('open_cash', {'opening': 0}, 2)
+        checkout = {'request_id': uuid.uuid4().hex, 'quote_id': quote['id'],
+            'quote_snapshot': get(quote=quote['id'])['snapshot'], 'delivery_mode': 'partial',
+            'deliveries': {str(p): 1.5, str(other): 1}, 'payments': [{'method': 'Efectivo', 'amount': 3100}]}
+        with self.assertRaisesRegex(ValueError, 'Existencias insuficientes'):
+            self.run_cmd('sale', checkout, 2)
+        self.assertEqual(get(quote=quote['id'])['lines'][0]['stock'], 1500)
+        self.assertFalse(get())
+        checkout['deliveries'].pop(str(other))
+        sale = self.run_cmd('sale', checkout, 2)
+        self.assertEqual(self.run_cmd('sale', checkout, 2)['delivery_id'], sale['delivery_id'])
+        sid = sale['id']
+        initial = get(receipt=sale['delivery_id'])
+        self.assertEqual((initial['total'], initial['debt'], initial['lines'][0]['current']), (310000, 0, 1500))
+        delivery_receipt = dispatch.receipt(self.store, 2, sale['delivery_id'], True)
+        self.assertIn('PRODUCTO', delivery_receipt)
+        self.assertIn('CANTIDAD', delivery_receipt)
+        self.assertIn('Manguera', delivery_receipt)
+        self.assertIn('1.5 m', delivery_receipt)
+        for unwanted in ('FACTURA PAGADA', 'Facturado:', 'Entregado antes:',
+                         'Entregado ahora:', 'Pendiente:', 'Total factura:', '$'):
+            self.assertNotIn(unwanted, delivery_receipt)
+        self.assertEqual(get()[0]['pending_count'], 2)
+        self.assertEqual(len(get(report=1, quote=quote['id'], product='manguera')), 1)
+        self.assertEqual(self.store.history(self.u,2,today(),today())['quotes'][0]['dispatch_status'], 'Parcialmente entregada')
+        with self.assertRaisesRegex(ValueError, 'devolución física'):
+            self.run_cmd('void_sale', {'sale_id': sid, 'reason': 'Prueba'}, 2)
+        detail = get(id=sid)
+        self.lot(p, 2, 600, b=2)
+        self.lot(other, 3, 100, b=2)
+        self.run_cmd('close_cash', {'counted': 3100}, 2)
+        delivery = {'sale_id': sid, 'version': detail['version'], 'request_id': uuid.uuid4().hex,
+            'deliveries': {str(detail['lines'][0]['id']): 1.5}}
+        with self.assertRaisesRegex(ValueError, 'supera lo pendiente'):
+            self.run_cmd('hardware_deliver', delivery, 2)
+        delivery['deliveries'][str(detail['lines'][0]['id'])] = 0.5
+        later = self.run_cmd('hardware_deliver', delivery, 2)
+        self.assertEqual(self.run_cmd('hardware_deliver', delivery, 2), later)
+        with self.assertRaisesRegex(ValueError, 'despacho cambió'):
+            self.run_cmd('hardware_deliver', {**delivery, 'request_id': uuid.uuid4().hex}, 2)
+        detail = get(id=sid)
+        final = self.run_cmd('hardware_deliver', {**delivery, 'version': detail['version'],
+            'request_id': uuid.uuid4().hex, 'deliveries': {str(l['id']): (l['pending']/1000 if l['unit']=='m' else l['pending'])
+                                                           for l in detail['lines']}}, 2)
+        self.assertEqual(get(id=sid)['dispatch_status'], 'Entregada completamente')
+        self.assertEqual(get(), [])
+        self.assertEqual(get(receipt=sale['delivery_id']), initial)
+        self.assertEqual(get(receipt=final['id'])['number'], 3)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*),SUM(amount) FROM payments WHERE sale_id=?',(sid,)).fetchone()[:], (1,310000))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM receivables WHERE sale_id=?',(sid,)).fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT COUNT(*),SUM(qty) FROM hardware_delivery_lines').fetchone()[:], (4,2502))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM stock_moves WHERE kind='Despacho de venta'").fetchone()[0],4)
+            self.assertEqual(db.execute('SELECT SUM(qty) FROM lots WHERE product_id=?',(p,)).fetchone()[0],1000)
+        with self.assertRaisesRegex(ValueError, 'ferretería'):
+            dispatch.query(self.store,1,{})
+
+    def test_hardware_pending_credit_can_be_voided_without_stock_moves(self):
+        import hardware_deliveries as dispatch
+
+        p = self.product('Tuerca', price=200, b=2)
+        self.lot(p, 3, 100, b=2)
+        self.run_cmd('open_cash', {'opening': 0}, 2)
+        customer = self.run_cmd('customer', {'name': 'Cliente de prueba'}, 2)['id']
+        quote = self.run_cmd('quote', {'customer_id': customer, 'valid_until': today(),
+            'lines': [{'product_id':p,'qty':5}]}, 2)
+        prepared = dispatch.query(self.store,2,{'quote':[str(quote['id'])]})
+        payload = {'quote_id':quote['id'], 'quote_snapshot':prepared['snapshot'], 'delivery_mode':'pending',
+            'request_id':uuid.uuid4().hex,'customer_id':customer,'allow_credit':True,'due':today(),'payments':[]}
+        with self.assertRaisesRegex(ValueError, 'cotización cambió'):
+            self.run_cmd('sale', {**payload, 'quote_snapshot':'anterior'}, 2)
+        sale = self.run_cmd('sale',payload,2)
+        self.assertEqual(dispatch.query(self.store,2,{})[0]['dispatch_status'],'Pendiente de entrega')
+        self.run_cmd('void_sale', {'sale_id':sale['id'],'reason':'Cliente canceló'}, 2)
+        self.assertFalse(dispatch.query(self.store,2,{}))
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT SUM(qty) FROM lots WHERE product_id=?',(p,)).fetchone()[0],3)
+            self.assertEqual(db.execute('SELECT status,balance FROM receivables WHERE sale_id=?',(sale['id'],)).fetchone()[:],('Anulado',0))
+
     def test_business_separation_and_quote(self):
         p=self.product();self.lot(p)
         h=self.product('Tornillo',price=1000,b=2);self.lot(h,10,500,b=2)
@@ -193,6 +441,10 @@ class CommerceTests(unittest.TestCase):
         self.run_cmd('open_cash',{'opening':0},2)
         payload={'request_id':uuid.uuid4().hex,'lines':[{'product_id':h,'qty':2}],'payments':[{'method':'Efectivo','amount':2000}],'quote_id':q['id']}
         s=self.run_cmd('sale',payload,2)
+        linked=self.store.history(self.u,2,today(),today())
+        self.assertEqual(next(item for item in linked['sales'] if item['id']==s['id'])['quote_id'],q['id'])
+        linked_quote=next(item for item in linked['quotes'] if item['id']==q['id'])
+        self.assertEqual((linked_quote['converted_sale'],linked_quote['converted_sale_number']),(s['id'],s['number']))
         payload['request_id']=uuid.uuid4().hex
         with self.assertRaises(ValueError): self.run_cmd('sale',payload,2)
         with self.assertRaisesRegex(ValueError,'convertida en venta'):
@@ -205,6 +457,7 @@ class CommerceTests(unittest.TestCase):
             audit=db.execute("SELECT detail FROM audit WHERE action='delete_quote' ORDER BY id DESC LIMIT 1").fetchone()
             self.assertIn('El cliente no realizó la compra',audit['detail'])
         self.assertIn('FE-000001',self.store.receipt(2,'sale',s['id']))
+        self.assertIn(f'COT-{q["id"]:06d}',self.store.receipt_text(2,'sale',s['id']))
         invoice=self.store.invoice(2,s['id'])
         self.assertIn('FACTURA DE VENTA',invoice)
         self.assertIn('Tornillo',invoice)
@@ -381,6 +634,31 @@ class CommerceTests(unittest.TestCase):
         with self.store.connect() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM sales_returns WHERE sale_id=?',(sale['id'],)).fetchone()[0],1)
 
+    def test_hardware_return_note_handles_multiple_lines_stock_cash_and_idempotency(self):
+        self.run_cmd('open_cash', {'opening': 200000}, 2)
+        stocked=self.product('Taladro con inventario',price=10000,b=2); self.lot(stocked,5,6000,b=2)
+        service=self.run_cmd('product',{'sku':uuid.uuid4().hex,'name':'Transporte sin inventario','unit':'und','price':5000,'track_inventory':False},2)['id']
+        sale=self.run_cmd('sale',{'request_id':uuid.uuid4().hex,'lines':[{'product_id':stocked,'qty':2},{'product_id':service,'qty':1}],'payments':[{'method':'Efectivo','amount':25000}]},2)
+        with self.store.connect() as db:
+            lines={line['product_id']:line for line in self.store.rows(db,'SELECT * FROM sale_lines WHERE sale_id=? ORDER BY id',(sale['id'],))}
+        request=uuid.uuid4().hex
+        payload={'sale_id':sale['id'],'request_id':request,'method':'Efectivo','reason':'Cliente cambió de decisión','note':'Artículos en buen estado','lines':[{'sale_line_id':lines[stocked]['id'],'qty':1},{'sale_line_id':lines[service]['id'],'qty':1}]}
+        first=self.run_cmd('sale_return',payload,2); repeated=self.run_cmd('sale_return',payload,2)
+        self.assertEqual(first['id'],repeated['id'])
+        self.assertEqual((first['total'],first['refund']), (1500000,1500000))
+        state=self.store.state(self.u,2)
+        stocked_state=next(product for product in state['products'] if product['id']==stocked)
+        self.assertEqual(stocked_state['available'],4)
+        self.assertEqual(state['cash']['expected'],21000000)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*),SUM(total) FROM sales_return_lines WHERE return_id=?',(first['id'],)).fetchone()[:],(2,1500000))
+            self.assertEqual(db.execute("SELECT COUNT(*),SUM(amount) FROM payments WHERE sale_id=? AND kind='Devolución'",(sale['id'],)).fetchone()[:],(1,-1500000))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM stock_moves WHERE kind='Devolución de venta' AND product_id=?",(stocked,)).fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM stock_moves WHERE kind='Devolución de venta' AND product_id=?",(service,)).fetchone()[0],0)
+        receipt=self.store.receipt_text(2,'sale_return',first['id'])
+        self.assertIn('Nota de devolución',receipt); self.assertIn('Taladro con inventario',receipt); self.assertIn('Transporte sin inventario',receipt)
+        self.assertIn('Dinero devuelto',receipt); self.assertIn('Cliente cambió de decisión',receipt)
+
     def test_customer_payment_allocates_oldest_invoices(self):
         p=self.product();self.lot(p,5);c=self.run_cmd('customer',{'name':'Cliente cartera','credit_limit':100000})['id']
         first=self.sale(p,1,0,customer_id=c,allow_credit=True,due=today())
@@ -545,7 +823,8 @@ class CommerceTests(unittest.TestCase):
         self.assertNotIn('El total de ventas incluye únicamente efectivo y Nequi',receipt)
         self.assertEqual(receipt.count('Cierre:'),1)
 
-    def test_cash_summary_discounts_returns_from_cash_and_nequi_sales(self):
+    def test_nequi_return_uses_accumulated_bank_without_changing_daily_close(self):
+        from finance import finance_state
         cash_product=self.product('Venta efectivo',price=10000);self.lot(cash_product,1)
         nequi_product=self.product('Venta Nequi',price=20000);self.lot(nequi_product,1)
         cash_sale=self.sale(cash_product,1,payments=[{'method':'Efectivo','amount':10000}])
@@ -554,12 +833,28 @@ class CommerceTests(unittest.TestCase):
         cash_line=next(line for line in history['sale_lines'] if line['sale_id']==cash_sale['id'])
         nequi_line=next(line for line in history['sale_lines'] if line['sale_id']==nequi_sale['id'])
         self.run_cmd('sale_return',{'sale_line_id':cash_line['id'],'qty':1,'method':'Efectivo','restock':'1','reason':'Devolución total','request_id':uuid.uuid4().hex})
-        self.run_cmd('sale_return',{'sale_line_id':nequi_line['id'],'qty':1,'method':'Nequi','restock':'1','reason':'Devolución total','request_id':uuid.uuid4().hex})
+        request=uuid.uuid4().hex
+        returned=self.run_cmd('sale_return',{'sale_line_id':nequi_line['id'],'qty':1,'method':'Nequi','restock':'1','reason':'Devolución total','request_id':request})
+        self.assertEqual(self.run_cmd('sale_return',{'sale_line_id':nequi_line['id'],'qty':1,'method':'Nequi','restock':'1','reason':'Devolución total','request_id':request})['id'],returned['id'])
         cash=self.store.state(self.u,1)['cash']
         self.assertEqual((cash['cash_sales'],cash['cash_refunds'],cash['cash_sales_net']),(1000000,1000000,0))
-        self.assertEqual((cash['nequi_sales'],cash['nequi_refunds'],cash['nequi_sales_net'],cash['nequi_total']),(2000000,2000000,0,0))
-        self.assertEqual(cash['collected_sales_total'],0)
+        self.assertEqual((cash['nequi_sales'],cash['nequi_refunds'],cash['nequi_sales_net'],cash['nequi_total']),(2000000,0,2000000,2000000))
+        self.assertEqual(cash['collected_sales_total'],2000000)
         self.assertEqual(cash['expected_without_opening'],0)
+        finance=finance_state(self.store,self.u,1)
+        self.assertEqual((finance['bank']['Nequi']['refunds'],finance['bank']['Nequi']['balance']),(2000000,-2000000))
+        movements=[item for item in finance['movements'] if item['source_type']=='sale_return']
+        self.assertEqual(len(movements),1)
+        self.assertEqual((movements[0]['account'],movements[0]['direction'],movements[0]['amount']),('Nequi',-1,2000000))
+        sale_in_history=next(item for item in self.store.history(self.u,1,today(),today())['sales'] if item['id']==nequi_sale['id'])
+        self.assertEqual(sale_in_history['return_notes'],f"{returned['id']}:2")
+        # Simula una nota histórica creada antes de esta corrección: al abrir Banco
+        # se reconstruye el movimiento una sola vez.
+        with self.store.connect() as db:
+            db.execute("DELETE FROM finance_movements WHERE source_type='sale_return' AND source_id=?",(returned['id'],))
+        repaired=finance_state(self.store,self.u,1)
+        self.assertEqual(len([item for item in repaired['movements'] if item['source_type']=='sale_return']),1)
+        self.assertEqual(finance_state(self.store,self.u,1)['bank']['Nequi']['balance'],-2000000)
 
     def test_customer_statement_groups_products_and_totals(self):
         p=self.product('Avena de fresa',price=6000);self.lot(p,3);customer=self.run_cmd('customer',{'name':'María Fiadora','document':'123','credit_limit':50000})['id']

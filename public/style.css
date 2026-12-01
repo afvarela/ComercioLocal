@@ -142,5 +142,33 @@ dialog{border-top:5px solid var(--action)}.dialog-header{margin-bottom:19px}.clo
 .react-toast.error{top:18px;bottom:auto;background:#b42318;border-color:#ffb4ac;color:#fff;box-shadow:0 10px 35px #7a191955}
 @keyframes toast-in{from{opacity:0;transform:translate(-50%,-10px)}to{opacity:1;transform:translate(-50%,0)}}
 @media(max-width:760px){.checkout-dialog .payment-list{grid-template-columns:1fr}.checkout-dialog .payment-method:first-child{grid-column:auto}.checkout-dialog .payment-method{grid-template-columns:34px minmax(0,1fr) 130px}}
+.sr-only{position:absolute!important;width:1px!important;height:1px!important;padding:0!important;margin:-1px!important;overflow:hidden!important;clip:rect(0,0,0,0)!important;white-space:nowrap!important;border:0!important}.return-note-lines{border:1px solid var(--line);border-radius:9px;overflow:hidden;margin-bottom:14px}.return-note-head,.return-note-row{display:grid;grid-template-columns:70px minmax(0,1fr) 115px 105px;gap:10px;align-items:center}.return-note-head{padding:9px 12px;background:var(--surface,#f5f8f4);font-size:11px;font-weight:750;text-transform:uppercase;color:var(--muted)}.return-note-row{padding:10px 12px;border-top:1px solid var(--line)}.return-note-row:first-of-type{border-top:0}.return-note-row small{display:block;margin-top:4px;line-height:1.35}.return-note-row input[type=number]{min-height:36px;padding:7px 8px;text-align:right}.return-check{justify-content:center;margin:0}.return-note-value{text-align:right;font-variant-numeric:tabular-nums}.return-note-total{display:flex;justify-content:space-between;align-items:center;background:var(--surface-deep,#edf4e9);border-radius:8px;padding:13px 15px;margin-bottom:17px}.return-note-total strong{font-size:22px}.return-note-lines+ .return-note-total{margin-top:0}@media(max-width:600px){.return-note-head{display:none}.return-note-row{grid-template-columns:38px minmax(0,1fr) 90px}.return-note-value{grid-column:2/-1}.return-note-row input[type=number]{width:90px}.return-note-lines{overflow:visible}}
 /* La ferretería reutiliza el carrito lateral del mini market. */
 .hardware-sale-total.ticket{padding:0;overflow:hidden}.hardware-sale-total .cart-lines{min-height:180px}.hardware-sale-total .ticket-summary{margin-top:auto}.hardware-sale-workspace{min-height:420px}
+
+.pending-delivery-bar{display:flex;align-items:center;gap:6px;min-width:0;margin-bottom:10px}
+.pending-delivery-bar>button{padding:2px 8px;font-size:15px}
+.pending-delivery-strip{display:flex;flex:1;gap:6px;overflow-x:auto;scrollbar-width:thin;min-width:0;white-space:nowrap}
+.pending-delivery-strip button{flex:none;padding:5px 9px;font-size:12px;color:#fff;background:#286244;border-color:#286244}
+.pending-delivery-strip button:hover{background:#347853}
+.delivery-dialog{width:min(1060px,96vw)}
+.delivery-fields{margin:12px 0}
+.delivery-fields .table-wrap,.delivery-dialog .table-wrap{margin-bottom:12px}
+.delivery-fields input[type=number],.delivery-dialog input[type=number]{width:95px;min-height:32px;padding:4px 7px}
+.delivery-actions{align-items:center;flex-wrap:wrap}
+.delivery-actions a{padding:8px}
+.delivery-report-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));align-items:end;gap:10px}
+.delivery-report-filters .field{margin:0}
+
+.card-fee-preview{background:#f6f9f5;border:1px solid var(--line);border-radius:8px;margin:10px 0;padding:12px}
+.card-fee-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:8px 0}
+.card-fee-grid span,.card-fee-grid strong{display:block}
+.card-fee-grid span{font-size:13px;color:var(--muted)}
+.card-fee-extra strong{font-size:1.4rem;color:#a6332f}
+.card-fee-gross strong{font-size:1.7rem;color:#1d6140}
+.card-fee-preview details{font-size:13px}
+.payment-method.card-charge-active{background:#f4f7ff;border-color:#7895dd;box-shadow:inset 0 0 0 1px #7895dd}.card-method-charge{color:#a6332f!important;font-weight:800!important}.card-fee-disabled{margin:8px 0;padding:8px 10px;border-left:4px solid #cf8a17;background:#fff5d9;color:#704c0c;font-size:12px}.card-fee-grid>div{padding:7px;border-radius:6px}.card-fee-extra{background:#fff0ef}.card-fee-gross{background:#e9f7ee}
+.card-total-cost{background:#fff0ef}.card-total-cost strong{color:#a6332f}.card-total-highlight{background:#e9f7ee}.card-total-highlight strong{color:#1d6140;font-size:1.2rem}
+
+/* Filas compactas de Ventas y recibos. */
+.sale-actions-select{width:132px;min-height:32px;padding:5px 26px 5px 8px;font-size:12px;font-weight:700;background:#fff}.return-note-links{display:flex;flex-direction:column;align-items:flex-start;gap:2px}.return-note-link{border:0;background:transparent;padding:1px 0;font-size:11px;color:var(--action,var(--green));text-decoration:underline;text-underline-offset:2px;white-space:nowrap}.return-note-link:hover{background:transparent;color:var(--green)}
