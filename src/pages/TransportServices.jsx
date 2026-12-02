@@ -1,0 +1,38 @@
+import React,{useEffect,useMemo,useState} from "react";
+import {api} from "../lib/api.js";
+import {cop,dt,localDate,uid} from "../lib/format.js";
+import {Badge,Button,Field,Head,Metrics,Modal,Notice,Panel,Select,Table} from "../components/UI.jsx";
+
+export default function TransportServices({business,onAction}){
+  const [data,setData]=useState({services:[],accounts:[]}),[loading,setLoading]=useState(true),[error,setError]=useState(""),[filter,setFilter]=useState(""),[search,setSearch]=useState(""),[start,setStart]=useState(""),[end,setEnd]=useState(""),[modal,setModal]=useState(null);
+  async function load(){setLoading(true);setError("");try{const query=new URLSearchParams();if(start)query.set("start",start);if(end)query.set("end",end);setData(await api(2,`/api/transport-services?${query}`));}catch(e){setError(e.message);}finally{setLoading(false);}}
+  useEffect(()=>{if(business===2)load();},[business]);
+  const services=useMemo(()=>data.services.filter(item=>(!filter||item.status===filter)&&(!search||`${item.provider_name} ${item.customer} ${item.sale_number}`.toLocaleLowerCase("es").includes(search.toLocaleLowerCase("es")))),[data,filter,search]);
+  const pending=data.services.filter(x=>x.status==="Pendiente de pago"),completed=data.services.filter(x=>x.status==="Completado");
+  async function save(values){const type=modal.type,payload={id:modal.item.id,...values,request_id:uid()};await api(2,"/api/transport-command",{action:type,data:payload});setModal(null);await load();}
+  if(business!==2)return null;
+  return <>
+    <Head title="Servicios de transporte" subtitle="Controla los transportes de terceros ya incluidos en las facturas." />
+    <Metrics items={[{label:"Pendiente por pagar",value:cop(pending.reduce((n,x)=>n+Number(x.amount),0)),note:`${pending.length} servicio(s)`},{label:"Pagado",value:cop(completed.reduce((n,x)=>n+Number(x.amount),0)),note:`${completed.length} servicio(s)`},{label:"Total registrado",value:cop(data.services.filter(x=>x.status!=="Cancelado").reduce((n,x)=>n+Number(x.amount),0)),note:"No se contabiliza como utilidad propia"}]}/>
+    {error&&<Notice>{error} <Button onClick={load}>Reintentar</Button></Notice>}
+    <Panel title="Transportes facturados" action={<Button onClick={load}>{loading?"Actualizando…":"Actualizar"}</Button>}>
+      <div className="report-filter-bar"><Field name="transport_start" label="Factura desde" type="date" value={start} onChange={e=>setStart(e.target.value)}/><Field name="transport_end" label="Factura hasta" type="date" value={end} onChange={e=>setEnd(e.target.value)}/><Field name="transport_search" label="Factura, cliente o conductor" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Buscar…"/><Select name="transport_status" label="Estado" value={filter} onChange={e=>setFilter(e.target.value)}><option value="">Todos</option><option>Pendiente de pago</option><option>Completado</option><option>Cancelado</option></Select><Button onClick={load}>Aplicar fechas</Button></div>
+      <Table headers={["Factura / fecha","Cliente","Conductor / tercero","Valor","Pago","Estado","Acciones"]} rows={services.map(item=>[
+        <><b>FE-{String(item.sale_number).padStart(6,"0")}</b><small>{dt(item.sale_created||item.service_date)}</small></>,item.customer,<>{item.provider_name}<small>{item.operator?`Registró: ${item.operator}`:""}</small></>,<b>{cop(item.amount)}</b>,item.paid_at?<>{item.method}<small>{item.origin}{item.account?` · ${item.account}`:""}<br/>{item.paid_at}{item.payment_note&&<><br/>{item.payment_note}</>}</small></>:"—",<Badge tone={item.status==="Completado"?"":item.status==="Cancelado"?"red":"warn"}>{item.status}</Badge>,<div className="compact-actions"><Button onClick={()=>onAction("invoice_sale",item.sale_id)}>Ver factura</Button><Button onClick={()=>window.open(`/invoice?business=2&id=${item.sale_id}`,"_blank","noopener")}>Imprimir factura</Button>{data.can_manage&&<Button onClick={()=>setModal({type:"edit_provider",item})}>Editar tercero</Button>}{data.can_manage&&item.status==="Pendiente de pago"&&<><Button primary onClick={()=>setModal({type:"complete",item})}>Registrar pago</Button><Button onClick={()=>setModal({type:"complete_historical",item})}>Marcar como pagado anteriormente</Button><Button onClick={()=>setModal({type:"cancel",item})}>Cancelar</Button></>}{item.status==="Completado"&&<Button accent onClick={()=>window.open(`/transport-clearance?business=2&id=${item.id}`,"_blank","noopener")}>Imprimir paz y salvo</Button>}</div>
+      ])}/>
+    </Panel>
+    {modal?.type==="edit_provider"&&<Modal title="Editar conductor o tercero" onClose={()=>setModal(null)} onSubmit={save}><Field name="provider_name" label="Nombre del tercero o conductor" defaultValue={modal.item.provider_name} required/></Modal>}
+    {modal?.type==="cancel"&&<Modal title="Cancelar servicio de transporte" onClose={()=>setModal(null)} onSubmit={save}><Notice>La factura original no se elimina ni se modifica. Solo se cancela el pago pendiente del servicio en este módulo.</Notice><label className="check"><input type="checkbox" required/> Confirmo la cancelación del registro</label></Modal>}
+    {modal?.type==="complete"&&<TransportPayment item={modal.item} accounts={data.accounts} onClose={()=>setModal(null)} onSave={save}/>} 
+    {modal?.type==="complete_historical"&&<HistoricalTransportPayment item={modal.item} onClose={()=>setModal(null)} onSave={save}/>} 
+  </>;
+}
+
+function HistoricalTransportPayment({item,onClose,onSave}){
+  return <Modal title="Marcar como pagado anteriormente" onClose={onClose} onSubmit={onSave} submit="Guardar pago anterior"><Notice info>Registra que los <b>{cop(item.amount)}</b> ya se pagaron antes de implementar este módulo. <b>No se descontará dinero</b> de la caja actual ni del banco.</Notice><Field name="paid_at" label="Fecha original del pago" type="date" defaultValue={localDate(0)} required/><Select name="method" label="Medio de pago original" required><option value="">Seleccionar</option><option>Efectivo</option><option>Nequi</option><option>Daviplata</option><option>Bancolombia</option><option>Datáfono</option><option>Otros</option></Select><Field name="note" label="Observación obligatoria" placeholder="Ej.: Pagado al conductor antes de activar el módulo" required/><label className="check"><input type="checkbox" required/> Confirmo que este pago fue realizado anteriormente y no debe generar un egreso nuevo</label></Modal>;
+}
+
+function TransportPayment({item,accounts,onClose,onSave}){
+  const [origin,setOrigin]=useState("Caja actual");
+  return <Modal title="Completar pago del transporte" onClose={onClose} onSubmit={onSave} submit="Registrar pago"><Notice info>Se pagarán <b>{cop(item.amount)}</b> a <b>{item.provider_name}</b>. Esta operación no crea otra factura ni utilidad.</Notice><Select name="origin" label="Origen del dinero" value={origin} onChange={e=>setOrigin(e.target.value)} required><option>Caja actual</option><option>Banco de dinero</option></Select><Select name="method" label="Medio de pago" required><option>Efectivo</option><option>Nequi</option><option>Daviplata</option><option>Bancolombia</option><option>Datáfono</option><option>Otros</option></Select>{origin==="Banco de dinero"&&<Select name="account_id" label="Cuenta correspondiente" required><option value="">Seleccionar cuenta</option>{accounts.map(account=><option key={account.id} value={account.id}>{account.name}</option>)}</Select>}<Field name="paid_at" label="Fecha de pago" type="date" defaultValue={localDate(0)} required/><label className="check"><input type="checkbox" required/> Confirmo que el dinero salió de la fuente seleccionada</label></Modal>;
+}

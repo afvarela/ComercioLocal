@@ -14,9 +14,10 @@ async function registerNequiReturn(tx,u,b,{id,number,saleNumber,created,refund})
     user_id:u.id,request_id:request,status:'confirmed',reversal_of:null});
 }
 
-const returnLines = `SELECT l.*,p.track_inventory,
+const returnLines = `SELECT l.*,p.track_inventory,COALESCE(q.pending,0) pending_delivery,
   COALESCE((SELECT SUM(r.qty) FROM sales_return_lines r WHERE r.sale_line_id=l.id),0) returned_qty
-  FROM sale_lines l JOIN products p ON p.id=l.product_id WHERE l.sale_id=? ORDER BY l.id`;
+  FROM sale_lines l JOIN products p ON p.id=l.product_id
+  LEFT JOIN hardware_delivery_quantities q ON q.id=l.id WHERE l.sale_id=? ORDER BY l.id`;
 
 export async function returnOptions(db,u,b,id) {
   admin(u);
@@ -47,22 +48,23 @@ export async function returnSaleLine(tx,u,b,d) {
     const qty=quantity(item.qty,line.unit);
     const returned=Number((await tx.one('SELECT COALESCE(SUM(qty),0) n FROM sales_return_lines WHERE sale_line_id=?',[line.id])).n||0);
     check(qty>0&&qty<=line.qty-returned,'La devolución supera la cantidad vendida');
+    const delivery=b===2?await tx.one('SELECT delivered,pending FROM hardware_delivery_quantities WHERE id=?',[line.id]):null;
+    const pendingRelease=Math.min(qty,Number(delivery?.pending||0)),physicalQty=qty-pendingRelease;
+    const releasedBefore=b===2?Number((await tx.one('SELECT COALESCE(SUM(qty),0) n FROM inventory_reservation_releases WHERE sale_line_id=?',[line.id])).n||0):0;
+    const physicalReturned=Math.max(0,returned-releasedBefore),cost=b===2&&delivery
+      ? (physicalQty&&Number(delivery?.delivered)>0?Number((BigInt(physicalQty)*BigInt(line.cost)*2n+BigInt(delivery.delivered))/(2n*BigInt(delivery.delivered))):0)
+      : Number((BigInt(qty)*BigInt(line.cost)*2n+BigInt(line.qty))/(2n*BigInt(line.qty)));
     const total=amount(qty,line.price,line.unit,line.price_basis);
-    const cost=Number((BigInt(qty)*BigInt(line.cost)*2n+BigInt(line.qty))/(2n*BigInt(line.qty)));
-    const restock=Number(Boolean(line.track_inventory)&&(b===2||item.restock===true||item.restock==='1'||item.restock===1));
-    prepared.push({line,qty,returned,total,cost,restock});
+    const restock=Number(Boolean(line.track_inventory)&&physicalQty>0&&(b===2||item.restock===true||item.restock==='1'||item.restock===1));
+    prepared.push({line,qty,returned,total,cost,restock,pendingRelease,physicalQty,physicalReturned});
     if(line.third_party)thirdTotal+=total;
     sale=sale||line;
-  }
-  if(b===2){
-    const dispatch=await tx.one('SELECT pending_count FROM hardware_delivery_sales WHERE id=?',[saleId]);
-    check(!dispatch?.pending_count,'Complete o concilie los materiales pendientes antes de registrar una devolución');
   }
   const method=d.method, reason=clean(d.reason);
   check(methods.includes(method)&&reason,'Indique el medio y motivo de devolución');
   if(thirdTotal){
     const prior=Number((await tx.one('SELECT COALESCE(SUM(rl.total),0) n FROM sales_return_lines rl JOIN sale_lines sl ON sl.id=rl.sale_line_id WHERE sl.sale_id=? AND sl.third_party=1',[saleId])).n||0);
-    const paid=Number((await tx.one("SELECT COALESCE(SUM(amount),0) n FROM third_party_payments WHERE sale_id=? AND status='confirmed'",[saleId])).n||0);
+    const paid=Number((await tx.one("SELECT COALESCE((SELECT SUM(amount) FROM third_party_payments WHERE sale_id=? AND status='confirmed'),0)+COALESCE((SELECT SUM(tsp.amount) FROM transport_service_payments tsp JOIN transport_services ts ON ts.id=tsp.service_id WHERE ts.sale_id=?),0)+COALESCE((SELECT SUM(thp.amount) FROM transport_historical_payments thp JOIN transport_services ts ON ts.id=thp.service_id WHERE ts.sale_id=?),0) n",[saleId,saleId,saleId])).n||0);
     check(sale.third_party_total-prior-thirdTotal>=paid,'Ya se entregó dinero al tercero; concilie ese pago antes de devolver el servicio');
   }
   const total=prepared.reduce((sum,item)=>sum+item.total,0);
@@ -74,9 +76,14 @@ export async function returnSaleLine(tx,u,b,d) {
   const id=await tx.insert('sales_returns',{business_id:b,number,sale_id:saleId,customer_id:sale.customer_id,
     cash_id:cash.id,created,user_id:u.id,reason,note:clean(d.note,1000),refund_method:method,total,debt_reduction,
     stock_return:Number(prepared.some(item=>item.restock)),request_id:request});
-  for(const item of prepared)await tx.insert('sales_return_lines',{return_id:id,sale_line_id:item.line.id,
+  for(const item of prepared){const returnLineId=await tx.insert('sales_return_lines',{return_id:id,sale_line_id:item.line.id,
     product_id:item.line.product_id,qty:item.qty,price:item.line.price,price_basis:item.line.price_basis,
-    total:item.total,cost:item.cost,restock:item.restock});
+    total:item.total,cost:item.cost,restock:item.restock});if(item.pendingRelease)tx.run('INSERT INTO inventory_reservation_releases(return_line_id,sale_line_id,qty) VALUES(?,?,?)',[returnLineId,item.line.id,item.pendingRelease]);
+    if(item.line.third_party){
+      const remaining=Math.max(0,item.line.total-(item.returned+item.qty)*item.line.total/item.line.qty);
+      tx.run("UPDATE transport_services SET amount=?,status=CASE WHEN ?=0 THEN 'Cancelado' ELSE status END,updated_at=? WHERE sale_line_id=? AND status='Pendiente de pago'",[Math.round(remaining),Math.round(remaining),created,item.line.id]);
+    }
+  }
   if(debt_reduction){
     const receivable=await tx.one('SELECT * FROM receivables WHERE sale_id=?',[saleId]);
     check(receivable&&receivable.balance>=debt_reduction,'Cuenta por cobrar no disponible');
@@ -94,7 +101,7 @@ export async function returnSaleLine(tx,u,b,d) {
   for(const item of prepared){
     if(!item.restock)continue;
     const line=item.line;
-    let remaining=item.qty, skip=item.returned;
+    let remaining=item.physicalQty, skip=item.physicalReturned;
     let balance=Number((await tx.one('SELECT COALESCE(SUM(qty),0) n FROM lots WHERE business_id=? AND product_id=?',[b,line.product_id])).n||0);
     for(const allocation of JSON.parse(line.allocations)){
       const ignored=Math.min(skip,allocation.qty);

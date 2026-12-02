@@ -19,14 +19,20 @@ export async function deliveryQuery(db, b, params) {
   if (params.get('quote') && !params.get('report')) {
     const quote = await one(db, 'SELECT * FROM quotes WHERE business_id=2 AND id=?', [Number(params.get('quote'))]);
     check(quote && !quote.converted_sale && quote.valid_until >= today(), 'Cotización vencida o facturada');
-    const lines = JSON.parse(quote.lines).map(({product_id,name,sku,qty,unit,price,price_basis,total,track_inventory,fixed_price,third_party}) =>
-      ({product_id,name,sku,qty,unit,price,price_basis,total,track_inventory:track_inventory===0?0:1,fixed_price:fixed_price===0?0:1,third_party:third_party===1?1:0}));
+    const lines = JSON.parse(quote.lines).map(({product_id,name,sku,qty,unit,price,price_basis,total,track_inventory,fixed_price,third_party,third_party_name}) =>
+      ({product_id,name,sku,qty,unit,price,price_basis,total,track_inventory:track_inventory===0?0:1,fixed_price:fixed_price===0?0:1,third_party:third_party===1?1:0,third_party_name:clean(third_party_name)}));
     const ids = JSON.stringify(lines.filter(line => line.product_id).map(line => line.product_id));
-    const stock = await rows(db, `SELECT product_id,SUM(qty) AS qty FROM lots
-      WHERE business_id=2 AND product_id IN (SELECT value FROM json_each(?))
-      AND qty>0 AND (expires IS NULL OR expires>=?) GROUP BY product_id`, [ids,today()]);
-    const byProduct = new Map(stock.map(l => [l.product_id,l.qty]));
-    for (const line of lines) line.stock = line.track_inventory===0?line.qty:byProduct.get(line.product_id) || 0;
+    const stock = await rows(db, `SELECT l.product_id,SUM(l.qty) AS physical,COALESCE(MAX(r.reserved),0) AS reserved FROM lots l
+      LEFT JOIN inventory_reservations r ON r.business_id=l.business_id AND r.product_id=l.product_id
+      WHERE l.business_id=2 AND l.product_id IN (SELECT value FROM json_each(?))
+      AND l.qty>0 AND (l.expires IS NULL OR l.expires>=?) GROUP BY l.product_id`, [ids,today()]);
+    const byProduct = new Map(stock.map(l => [l.product_id,l]));
+    for (const line of lines) {
+      const item=byProduct.get(line.product_id),physical=Number(item?.physical||0),reserved=Number(item?.reserved||0);
+      line.stock=line.track_inventory===0?line.qty:physical;
+      line.available=line.track_inventory===0?line.qty:Math.max(0,physical-reserved);
+      line.reserved=line.track_inventory===0?0:reserved;
+    }
     return { id:quote.id, total:quote.total, customer_id:quote.customer_id, snapshot:quoteSnapshot(quote), lines };
   }
   if (params.get('id')) {
@@ -91,6 +97,15 @@ export function quoteDispatch(d, quote) {
 
 export async function recordDelivery(tx, u, sale, lines, extras, number, request) {
   const created = now();
+  if (number === 1) {
+    for (const line of lines.filter(item => item.track_inventory !== 0)) {
+      const physical = Number((await tx.one(`SELECT COALESCE(SUM(qty),0) qty FROM lots
+        WHERE business_id=2 AND product_id=? AND qty>0 AND (expires IS NULL OR expires>=?)`, [line.product_id,today()])).qty || 0);
+      const reserved = Number((await tx.one('SELECT COALESCE(reserved,0) reserved FROM inventory_reservations WHERE business_id=2 AND product_id=?', [line.product_id]))?.reserved || 0);
+      const available=Math.max(0,physical-reserved);check(line.qty<=physical,`Existencias insuficientes: ${line.name}. Existencia física: ${physical}`);
+      if(line.qty>available){check(clean(sale.reservation_override_reason),'Escriba el motivo obligatorio para utilizar inventario reservado');line.reservation_used=line.qty-available;}
+    }
+  }
   const business = await tx.one('SELECT name,nit,address,phone FROM businesses WHERE id=2');
   const customer = sale.customer_id ? await tx.scoped('customers', sale.customer_id, 2) : null;
   const snapshot = {
@@ -104,6 +119,7 @@ export async function recordDelivery(tx, u, sale, lines, extras, number, request
   const id = await tx.insert('hardware_deliveries', { sale_id: sale.id, number, request_id: request, created,
     user_id: u.id, receipt: JSON.stringify(snapshot), pending_count: lines.filter(l => l.pending > l.deliver).length,
     has_delivered: Number(lines.some(l => l.delivered || l.deliver)) });
+  if(number===1)for(const line of lines.filter(item=>item.reservation_used>0))await tx.insert('inventory_reservation_uses',{business_id:2,sale_id:sale.id,sale_line_id:line.id,product_id:line.product_id,qty:line.reservation_used,reason:clean(sale.reservation_override_reason,1000),user_id:u.id,created,request_id:`${request}:reservation:${line.product_id}`});
   const shipping = lines.filter(l => l.deliver > 0);
   const lotsByProduct = new Map(shipping.map(l => [l.product_id, []]));
   const cutoff = today();

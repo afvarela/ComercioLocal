@@ -16,6 +16,21 @@ export async function syncCatalog(business,request,{full=false}={}){
   return true;
  };
  try{
+  // Inventario necesita una fotografía autoritativa de existencias, reservas y
+  // disponible. No reutilice aquí un catálogo completo antiguo: los cambios de
+  // despachos anteriores a los disparadores incrementales podrían no estar en
+  // catalog_changes y dejar la reserva visualmente en cero.
+  if(full){
+   let fresh={products:[],after:0,cursor:0,baselineCursor:0,complete:false,epoch:0},page;
+   do{
+    page=await request(`/api/catalog?after=${fresh.after}&limit=100`);
+    const epoch=Number(page.epoch||1);
+    if(fresh.epoch&&fresh.epoch!==epoch)fresh={products:[],after:0,cursor:0,baselineCursor:0,complete:false,epoch};
+    fresh={...fresh,epoch,products:merge(fresh.products,page.products),after:page.after,cursor:Number(page.cursor||fresh.cursor||0),baselineCursor:Number(page.cursor||fresh.baselineCursor||0),complete:!page.has_more};
+   }while(page.has_more);
+   await persist(business,fresh);
+   return fresh;
+  }
   if(saved.complete&&saved.cursor>0){let page;do{page=await request(`/api/catalog?since=${saved.cursor}&limit=100`);if(await resetIfChanged(page))return syncCatalog(business,request,{full});saved={...saved,epoch:Number(page.epoch||1),products:merge(saved.products,page.products,page.deleted),cursor:page.cursor,complete:true};await persist(business,saved);}while(page.has_more);return saved;}
   do{
    const after=Number(saved.after||0),limit=after?100:30,page=await request(`/api/catalog?after=${after}&limit=${limit}`);

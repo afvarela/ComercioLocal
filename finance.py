@@ -1,6 +1,5 @@
 import json, re, secrets
-from datetime import datetime, date
-from zoneinfo import ZoneInfo
+from datetime import datetime, date, timezone, timedelta
 
 def clean(value, limit=500): return str(value or '').strip()[:limit]
 def cents(value):
@@ -43,7 +42,7 @@ def register_nequi_return(db,business,return_id,number,sale_number,created,user_
     if prior: return prior['id']
     account=one(db,"SELECT id FROM finance_accounts WHERE business_id=? AND name='Nequi' AND active=1",(business,))
     if not account: raise ValueError('La cuenta financiera Nequi no está disponible')
-    effective=datetime.fromisoformat(str(created).replace('Z','+00:00')).astimezone(ZoneInfo('America/Bogota')).date().isoformat()
+    effective=datetime.fromisoformat(str(created).replace('Z','+00:00')).astimezone(timezone(timedelta(hours=-5))).date().isoformat()
     return movement(db,{'id':user_id},business,account['id'],refund,-1,'Devolución a cliente',
         f'Nota de devolución ND-{number:06d} · factura #{sale_number:06d}',effective,
         'sale_return',return_id,request)
@@ -109,10 +108,14 @@ def finance_state(store,user,business,start='2000-01-01',end='2999-12-31'):
         bank_sales=one(db,'SELECT COALESCE(SUM(efectivo),0) efectivo,COALESCE(SUM(nequi),0) nequi,COALESCE(SUM(bancolombia),0) bancolombia FROM finance_bank_closures WHERE business_id=?',(business,))
         bank_spent={item['account']:item['amount'] for item in rows(db,"SELECT a.name account,COALESCE(SUM(p.amount),0) amount FROM finance_accounts a LEFT JOIN finance_invoice_payments p ON p.account_id=a.id AND p.business_id=? AND p.status='confirmed' WHERE a.business_id=? AND a.name IN ('Efectivo','Nequi','Bancolombia') GROUP BY a.id,a.name",(business,business))}
         bank_refunds={item['account']:item['amount'] for item in rows(db,"SELECT a.name account,COALESCE(SUM(m.amount),0) amount FROM finance_accounts a LEFT JOIN finance_movements m ON m.account_id=a.id AND m.business_id=? AND m.source_type='sale_return' AND m.direction=-1 AND m.status='confirmed' WHERE a.business_id=? AND a.name IN ('Efectivo','Nequi','Bancolombia') GROUP BY a.id,a.name",(business,business))}
-        third_spent={item['method']:item['amount'] for item in rows(db,"SELECT tp.method,COALESCE(SUM(tp.amount),0) amount FROM third_party_payments tp JOIN cash_sessions c ON c.id=tp.cash_id WHERE tp.business_id=? AND tp.status='confirmed' AND c.closed IS NOT NULL GROUP BY tp.method",(business,))}
+        third_spent={item['method']:item['amount'] for item in rows(db,"""SELECT method,SUM(amount) amount FROM (
+          SELECT tp.method,tp.amount FROM third_party_payments tp JOIN cash_sessions c ON c.id=tp.cash_id WHERE tp.business_id=? AND tp.status='confirmed' AND c.closed IS NOT NULL
+          UNION ALL SELECT tsp.method,tsp.amount FROM transport_service_payments tsp JOIN cash_sessions c ON c.id=tsp.cash_id WHERE tsp.business_id=? AND tsp.origin='Caja actual' AND c.closed IS NOT NULL
+          UNION ALL SELECT a.name method,tsp.amount FROM transport_service_payments tsp JOIN finance_accounts a ON a.id=tsp.account_id WHERE tsp.business_id=? AND tsp.origin='Banco de dinero'
+        ) GROUP BY method""",(business,business,business))}
         bank={method:{'sales':bank_sales[column],'spent':bank_spent.get(method,0),'third_party_paid':third_spent.get(method,0),'refunds':bank_refunds.get(method,0),'balance':bank_sales[column]-bank_spent.get(method,0)-third_spent.get(method,0)-bank_refunds.get(method,0)} for method,column in BANK_METHODS}
         bank['total']=sum(bank[method]['balance'] for method,_ in BANK_METHODS)
-        invoice_expenses=sum(item['total'] for item in invoices); other_outflows=one(db,"SELECT COALESCE(SUM(amount),0) n FROM finance_movements WHERE business_id=? AND direction=-1 AND status='confirmed' AND COALESCE(source_type,'') NOT IN ('invoice','transfer','cash_close','third_party','sale_return')",(business,))['n']
+        invoice_expenses=sum(item['total'] for item in invoices); other_outflows=one(db,"SELECT COALESCE(SUM(amount),0) n FROM finance_movements WHERE business_id=? AND direction=-1 AND status='confirmed' AND COALESCE(source_type,'') NOT IN ('invoice','transfer','cash_close','third_party','transport_service','sale_return')",(business,))['n']
         bank['invoice_expenses']=invoice_expenses; bank['other_outflows']=other_outflows; bank['expenses']=invoice_expenses+other_outflows; bank['third_party_paid']=sum(third_spent.values()); bank['refunds']=sum(bank_refunds.values())
         used=one(db,"SELECT COALESCE(SUM(amount),0) n FROM finance_reinvestment_uses WHERE business_id=? AND status='confirmed'",(business,))['n']; accrued=sum(x['reinvestment'] for x in profits)
         month=date.today().isoformat()[:7]; monthly=[x for x in moves if x['effective_date'].startswith(month)]

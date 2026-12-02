@@ -21,7 +21,9 @@ export default function Checkout({ total, business, cart, customers, customerDep
   const [activeMethod, setActiveMethod] = useState("Efectivo");
   const printButton = useRef(null);
   const payment = paymentState(total, values,saleMethods);
-  const thirdPartyTotal=cart.filter(line=>line.third_party).reduce((sum,line)=>sum+Math.round(Number(line.qty)*Number(line.price)/(line.unit==="g"?Number(line.price_basis||1000):line.unit==="m"?1000:1)),0);
+  const saleLines=quote?.lines?.length?quote.lines:cart;
+  const thirdPartyTotal=saleLines.filter(line=>line.third_party).reduce((sum,line)=>sum+Math.round(Number(line.total??(Number(line.qty)*Number(line.price)/(line.unit==="g"?Number(line.price_basis||1000):line.unit==="m"?1000:1)))),0);
+  const reservedUse=business===2?saleLines.filter(line=>!line.unregistered&&!line.dairy&&line.track_inventory!==0&&Number(line.qty)>Number(line.available||0)).map(line=>({...line,reservedQty:Number(line.qty)-Number(line.available||0)})):[];
   const ownTotal=total-thirdPartyTotal;
   let fee, suggestedFee, feeError;
   try {
@@ -60,7 +62,7 @@ export default function Checkout({ total, business, cart, customers, customerDep
     if (Number(values["Saldo a favor"]||0)>0&&!client) throw Error("Selecciona el cliente dueño del saldo a favor.");
     if (Math.round(Number(values["Saldo a favor"]||0)*100)>availableDeposit) throw Error("El valor supera el saldo a favor disponible del cliente.");
     await onSave({
-      lines: cart.filter((line) => !line.unregistered&&!line.dairy).map((line) => ({ product_id: line.id, qty: qty(line.qty, line.unit), ...((line.fixed_price===0||(line.fixed_price==null&&Number(line.price||0)<=0)||line.manualPrice)?{price:line.price/100}:{}) })),
+      lines: cart.filter((line) => !line.unregistered&&!line.dairy).map((line) => ({ product_id: line.id, qty: qty(line.qty, line.unit), third_party_name: line.third_party_name || "", ...((line.fixed_price===0||(line.fixed_price==null&&Number(line.price||0)<=0)||line.manualPrice)?{price:line.price/100}:{}) })),
       dairy_lines: cart.filter((line) => line.dairy).map((line) => ({ product_id: line.dairy_product_id, qty: qty(line.qty, line.unit), reservation_id: line.reservation_id || null })),
       unregistered_lines: cart.filter((line) => line.unregistered).map(unregisteredLinePayload),
       payments: saleMethods.map((method) => ({ method, amount: values[method] || 0 })),
@@ -76,6 +78,7 @@ export default function Checkout({ total, business, cart, customers, customerDep
       } : {}),
       cash_received: payment.cash,
       change_given: payment.change,
+      reservation_override_reason: reservedUse.length ? data.reservation_override_reason : "",
       _print_receipt: data.print_receipt !== "0",
     });
   }
@@ -85,6 +88,7 @@ export default function Checkout({ total, business, cart, customers, customerDep
       {quote && <Notice info>Esta factura se generará desde la cotización <b>COT-{String(quoteId).padStart(6,"0")}</b>. La relación quedará visible en Ventas y Cotizaciones.</Notice>}
       <div className="checkout-total"><span>Total de la venta</span><strong>{cop(total)}</strong></div>
       {!!thirdPartyTotal&&<div className="cash-summary"><span>Venta propia <b>{cop(ownTotal)}</b></span><span>Servicios de terceros <b>{cop(thirdPartyTotal)}</b></span></div>}
+      {!!reservedUse.length&&<Notice><b>Advertencia: usarás inventario reservado para otros despachos.</b>{reservedUse.map(line=><div key={line.id}>{line.name}: {qty(line.reservedQty,line.unit)} {line.unit} de la reserva</div>)}<Field name="reservation_override_reason" label="Motivo obligatorio para utilizar la reserva" required placeholder="Explica por qué se autoriza esta venta" /></Notice>}
       {quote && <QuoteDeliveryFields quote={quote} mode={deliveryMode} setMode={setDeliveryMode}
         deliveries={deliveries} setDeliveries={setDeliveries} />}
       <p className="payment-help">Selecciona el nombre de un medio para usarlo solo. Para un pago mixto, escribe los importes de la venta en los campos.</p>

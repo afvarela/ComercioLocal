@@ -429,6 +429,8 @@ export function Inventory({
               "Precio",
               "Costo promedio",
               "Margen de ganancia",
+              "Existencia",
+              "Reserva",
               "Disponible",
               "Mínimo",
               "Estado",
@@ -447,6 +449,8 @@ export function Inventory({
               cop(p.price),
               cop(p.current_cost) + " / " + base(p.unit, p.price_basis),
               `${gainMargin(p.price, p.current_cost).toLocaleString("es-CO", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`,
+              p.track_inventory === 0 ? "—" : stockLabel(p.stock, p.unit),
+              p.track_inventory === 0 ? "—" : <span className={`reservation-stock ${Number(p.reserved || 0) > 0 ? "active" : ""}`}>{stockLabel(p.reserved || 0, p.unit)}</span>,
               <span className={p.track_inventory !== 0 && p.available <= p.min_stock ? "warn-text" : ""}>
                 {p.track_inventory === 0 ? "No controla inventario" : stockLabel(p.available, p.unit)}
               </span>,
@@ -657,7 +661,7 @@ export function Cash({ state, history, business, admin, onAction }) {
             {Number(c.nequi_total || 0) > 0 && <Button onClick={() => onAction("cash_nequi_adjustment")}>
               Ajuste de efectivo y Nequi
             </Button>}
-            {admin && !!(state.third_party_pending || []).length && <Button onClick={() => onAction("third_party_payment")}>
+            {admin && business!==2 && !!(state.third_party_pending || []).length && <Button onClick={() => onAction("third_party_payment")}>
               Entregar dinero a tercero
             </Button>}
             <Button primary onClick={() => onAction("close_cash")}>
@@ -784,6 +788,7 @@ export function Sales({
   start,
   end,
   onDates,
+  onLoadMoreSales,
 }) {
   const [customerFilter, setCustomerFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
@@ -827,13 +832,14 @@ export function Sales({
     return customerMatches && statusMatches && methodMatches && saleMatches && quoteMatches;
   });
   const collections = history.collections || [];
-  const collectionTotal = collections.reduce((sum, item) => sum + Number(item.amount || 0), 0);
-  const collectionCash = collections.filter((item) => item.method === "Efectivo").reduce((sum, item) => sum + Number(item.amount || 0), 0);
-  const collectionNequi = collections.filter((item) => item.method === "Nequi").reduce((sum, item) => sum + Number(item.amount || 0), 0);
+  const collectionTotal = Number(history.collections_summary?.total ?? collections.reduce((sum, item) => sum + Number(item.amount || 0), 0));
+  const collectionCash = Number(history.collections_summary?.cash ?? collections.filter((item) => item.method === "Efectivo").reduce((sum, item) => sum + Number(item.amount || 0), 0));
+  const collectionNequi = Number(history.collections_summary?.nequi ?? collections.filter((item) => item.method === "Nequi").reduce((sum, item) => sum + Number(item.amount || 0), 0));
   const profitSales = sales.filter((sale) => !sale.offline && sale.status === "active");
   const realNetSales = profitSales.reduce((sum, sale) => sum + Number(sale.total || 0) - Number(sale.third_party_total || 0) - (Number(sale.returned_total || 0) - Number(sale.returned_third_party || 0)), 0);
   const realNetCost = profitSales.reduce((sum, sale) => sum + Number(sale.cost || 0) - Number(sale.returned_cost || 0), 0);
   const realProfit = realNetSales - realNetCost;
+  const summary = history.sales_summary;
   return (
     <>
       <Head
@@ -850,10 +856,10 @@ export function Sales({
         <label className="field">Medio de pago<select value={methodFilter} onChange={(event) => setMethodFilter(event.target.value)}><option value="">Todos</option>{methods.map((method)=><option key={method}>{method}</option>)}<option>Fiado</option></select></label>
       </div>
       <Metrics items={[
-        { label: "Ventas netas del período", value: cop((history.sales || []).filter((sale) => sale.status !== "void").reduce((sum, sale) => sum + Number(sale.receipt_total ?? sale.total ?? 0) - Number(sale.returned_total || 0), 0)), note: "Facturado menos notas de devolución" },
-        ...(admin ? [{ label: "Utilidad real", value: cop(realProfit), note: `Ventas propias netas ${cop(realNetSales)} − costo ${cop(realNetCost)}. Excluye servicios de terceros.` }] : []),
-        ...(admin ? [{ label: "Servicios de terceros", value: cop(profitSales.reduce((sum,sale)=>sum+Number(sale.third_party_total||0)-Number(sale.returned_third_party||0),0)), note: "Dinero recaudado para otras personas; no es ingreso propio" }] : []),
-        { label: "Abonos a fiados", value: cop(collectionTotal), note: `${collections.length} recaudo(s) recibido(s)` },
+        { label: "Ventas netas del período", value: cop(summary?.net_receipt_total ?? (history.sales || []).filter((sale) => sale.status !== "void").reduce((sum, sale) => sum + Number(sale.receipt_total ?? sale.total ?? 0) - Number(sale.returned_total || 0), 0)), note: "Facturado menos notas de devolución" },
+        ...(admin ? [{ label: "Utilidad real", value: cop(summary?.real_profit ?? realProfit), note: `Ventas propias netas ${cop(summary?.real_net_sales ?? realNetSales)} − costo ${cop(summary?.real_net_cost ?? realNetCost)}. Excluye servicios de terceros.` }] : []),
+        ...(admin ? [{ label: "Servicios de terceros", value: cop(summary ? Number(summary.third_party || 0) - Number(summary.returned_third_party || 0) : profitSales.reduce((sum,sale)=>sum+Number(sale.third_party_total||0)-Number(sale.returned_third_party||0),0)), note: "Dinero recaudado para otras personas; no es ingreso propio" }] : []),
+        { label: "Abonos a fiados", value: cop(collectionTotal), note: `${history.collections_summary?.count ?? collections.length} recaudo(s) recibido(s)` },
         { label: "Abonos en efectivo", value: cop(collectionCash), note: "Entran al efectivo de caja" },
         { label: "Abonos por Nequi", value: cop(collectionNequi), note: "Entran al recaudo de Nequi" },
       ]} />
@@ -896,6 +902,7 @@ export function Sales({
           ])}
         />
       </Panel>
+      {history.has_more && <div className="pagination-actions"><Button onClick={onLoadMoreSales}>Mostrar 80 ventas anteriores</Button></div>}
       {admin && (history.sales_returns || []).length > 0 && <Panel className="subsection" title="Notas de devolución">
         <Table headers={["Nota / fecha", "Factura", "Cliente", "Motivo", "Medio", "Valor", "Acción"]} rows={(history.sales_returns || []).map((item) => [
           <><b>{business === 2 ? "ND-FE" : "ND-MM"}-{String(item.number).padStart(6, "0")}</b><small>{dt(item.created)} · {item.operator}</small></>,

@@ -1,7 +1,7 @@
 import { cardFee } from '../cloudflare/card-fees.mjs';
 import { cardReport } from '../cloudflare/card-fee-store.mjs';
 import { financeState } from '../cloudflare/finance.mjs';
-import { history as salesHistory, receipt, receiptText, state as readState } from '../cloudflare/read.mjs';
+import { catalog as readCatalog, history as salesHistory, salesHistory as pagedSalesHistory, receipt, receiptText, state as readState } from '../cloudflare/read.mjs';
 import test from 'node:test';
 import {readFileSync,readdirSync} from 'node:fs';
 import {deliveryQuery,deliveryReceipt} from '../cloudflare/hardware-deliveries.mjs';
@@ -11,6 +11,7 @@ import {logisticsCommand} from '../cloudflare/logistics.mjs';
 import {command as storeCommand,today} from '../cloudflare/store.mjs';
 import {stockHistory,customerStatement} from '../cloudflare/read.mjs';
 import {dairyCommand,dairyState} from '../cloudflare/dairy.mjs';
+import {transportCommand,transportState,transportClearance} from '../cloudflare/transport.mjs';
 
 class SQLiteD1 {
   constructor(){this.db=new DatabaseSync(':memory:')}
@@ -53,6 +54,30 @@ class LogisticsD1 {
     throw Error('SQL run no simulado: '+sql);
   }
 }
+
+test('Ventas y recibos pagina 80 registros sin ejecutar el historial general',async()=>{
+  const db=new SQLiteD1();
+  db.db.exec(`
+    CREATE TABLE users(id INTEGER PRIMARY KEY,name TEXT);
+    INSERT INTO users VALUES(1,'Admin');
+    CREATE TABLE customers(id INTEGER PRIMARY KEY,name TEXT,phone TEXT,document TEXT,email TEXT);
+    CREATE TABLE sales(id INTEGER PRIMARY KEY,business_id INTEGER,number INTEGER,user_id INTEGER,cash_id INTEGER,customer_id INTEGER,created TEXT,total INTEGER,dairy_total INTEGER DEFAULT 0,third_party_total INTEGER DEFAULT 0,cost INTEGER DEFAULT 0,debt INTEGER DEFAULT 0,original_debt INTEGER DEFAULT 0,status TEXT DEFAULT 'active',request_id TEXT,quote_id INTEGER,cash_received INTEGER DEFAULT 0,change_given INTEGER DEFAULT 0);
+    CREATE TABLE hardware_deliveries(id INTEGER PRIMARY KEY,sale_id INTEGER,number INTEGER);
+    CREATE TABLE sales_returns(id INTEGER PRIMARY KEY,business_id INTEGER,number INTEGER,sale_id INTEGER,customer_id INTEGER,created TEXT,user_id INTEGER,reason TEXT,refund_method TEXT,total INTEGER);
+    CREATE TABLE sales_return_lines(id INTEGER PRIMARY KEY,return_id INTEGER,sale_line_id INTEGER,cost INTEGER,total INTEGER);
+    CREATE TABLE sale_lines(id INTEGER PRIMARY KEY,sale_id INTEGER,third_party INTEGER DEFAULT 0);
+    CREATE TABLE payments(id INTEGER PRIMARY KEY,sale_id INTEGER,method TEXT,amount INTEGER);
+    CREATE TABLE dairy_payments(id INTEGER PRIMARY KEY,sale_id INTEGER,method TEXT,amount INTEGER);
+    CREATE TABLE collections(id INTEGER PRIMARY KEY,business_id INTEGER,customer_id INTEGER,user_id INTEGER,created TEXT,amount INTEGER,method TEXT);
+    CREATE TABLE email_queue(id INTEGER PRIMARY KEY,business_id INTEGER,created TEXT,status TEXT,recipient TEXT,error TEXT);
+  `);
+  const insert=db.db.prepare("INSERT INTO sales(id,business_id,number,user_id,cash_id,created,total,cost,status,request_id) VALUES(?,1,?,1,1,?,100000,60000,'active',?)");
+  for(let id=1;id<=85;id++)insert.run(id,id,`2026-11-30T${String(10+Math.floor(id/60)).padStart(2,'0')}:${String(id%60).padStart(2,'0')}:00.000Z`,`req-${id}`);
+  const first=await pagedSalesHistory(db,{id:1,role:'admin'},1,'2026-11-30','2026-11-30',{limit:80});
+  assert.equal(first.sales.length,80);assert.equal(first.has_more,true);assert.equal(first.next_before,6);assert.equal(first.sales_summary.transactions,85);
+  const second=await pagedSalesHistory(db,{id:1,role:'admin'},1,'2026-11-30','2026-11-30',{limit:80,before:first.next_before});
+  assert.equal(second.sales.length,5);assert.equal(second.has_more,false);assert.deepEqual(second.sales.map(s=>s.id),[5,4,3,2,1]);
+});
 
 test('D1 conserva el estado activo al editar un producto y solo lo cambia de forma explicita',async()=>{
   const db=new SQLiteD1();
@@ -148,7 +173,7 @@ test('D1 descuenta una venta una sola vez y conserva antes y después',async()=>
     CREATE TABLE lots(id INTEGER PRIMARY KEY,business_id INTEGER,product_id INTEGER,code TEXT,expires TEXT,qty INTEGER,cost INTEGER,cost_basis INTEGER,supplier TEXT,reference TEXT,created TEXT,original_qty INTEGER,purchase_id INTEGER,status TEXT);
     INSERT INTO lots VALUES(1,1,1,'LOTE-1',NULL,10,300000,1,'Proveedor','','2026-11-06T12:00:00.000Z',10,NULL,'Activo');
     CREATE TABLE sales(id INTEGER PRIMARY KEY,business_id INTEGER,number INTEGER,user_id INTEGER,cash_id INTEGER,customer_id INTEGER,created TEXT,total INTEGER,third_party_total INTEGER DEFAULT 0,dairy_total INTEGER,cost INTEGER,debt INTEGER,original_debt INTEGER,due TEXT,request_id TEXT UNIQUE,quote_id INTEGER,cash_received INTEGER,change_given INTEGER,status TEXT DEFAULT 'active');
-    CREATE TABLE sale_lines(id INTEGER PRIMARY KEY,sale_id INTEGER,product_id INTEGER,name TEXT,sku TEXT,unit TEXT,qty INTEGER,price INTEGER,total INTEGER,cost INTEGER,allocations TEXT,price_basis INTEGER,third_party INTEGER DEFAULT 0);
+    CREATE TABLE sale_lines(id INTEGER PRIMARY KEY,sale_id INTEGER,product_id INTEGER,name TEXT,sku TEXT,unit TEXT,qty INTEGER,price INTEGER,total INTEGER,cost INTEGER,allocations TEXT,price_basis INTEGER,third_party INTEGER DEFAULT 0,third_party_name TEXT DEFAULT '');
     CREATE TABLE third_party_collections(id INTEGER PRIMARY KEY,business_id INTEGER,sale_id INTEGER,cash_id INTEGER,method TEXT,amount INTEGER,created TEXT);
     CREATE TABLE stock_moves(id INTEGER PRIMARY KEY,business_id INTEGER,product_id INTEGER,lot_id INTEGER,user_id INTEGER,created TEXT,qty INTEGER,kind TEXT,reference TEXT,cost INTEGER,cost_basis INTEGER,balance_before INTEGER,balance_after INTEGER,note TEXT,request_id TEXT);
     CREATE UNIQUE INDEX idx_stock_moves_request ON stock_moves(business_id,request_id) WHERE request_id IS NOT NULL;
@@ -324,7 +349,7 @@ test('D1 registra entregas concurrentes de una factura una sola vez y conserva s
   const migrations=new URL('../cloudflare/migrations/',import.meta.url);
   for(const file of readdirSync(migrations).sort())db.db.exec(readFileSync(new URL(file,migrations),'utf8'));
   db.db.exec("INSERT INTO users(id,username,name,password,role) VALUES(1,'admin','Operador','test','admin')");
-  const user={id:1,name:'Operador',role:'admin'};
+  const user={id:1,name:'Operador',role:'admin',businesses:'[2]'};
   const run=(action,data)=>storeCommand(db,user,2,action,data);
   const get=(args={})=>deliveryQuery(db,2,new URLSearchParams(args));
   // A D1 batch commits atomically, including the revision check.
@@ -349,8 +374,9 @@ test('D1 registra entregas concurrentes de una factura una sola vez y conserva s
   const prepared=await get({quote:q.id});
   const payload={quote_id:q.id,quote_snapshot:prepared.snapshot,delivery_mode:'partial',
     deliveries:{[p.id]:2},request_id:crypto.randomUUID(),payments:[{method:'Efectivo',amount:25000}]};
-  await assert.rejects(run('sale',{...payload,deliveries:{[p.id]:3}}),/Existencias insuficientes/);
+  await assert.rejects(run('sale',{...payload,deliveries:{[p.id]:3}}),/Existencias.*insuficientes/);
   assert.equal(db.db.prepare('SELECT COUNT(*) n FROM sales').get().n,0);
+  await run('receive',{product_id:p.id,qty:3,cost:3000});
   const sale=await run('sale',payload);
   assert.equal((await run('sale',payload)).delivery_id,sale.delivery_id);
   const linked=await salesHistory(db,user,2,today(),today());
@@ -361,6 +387,9 @@ test('D1 registra entregas concurrentes de una factura una sola vez y conserva s
   assert.match(await receiptText(db,2,'sale',sale.id),new RegExp(`COT-${String(q.id).padStart(6,'0')}`));
   assert.equal((await get())[0].pending_count,1);
   assert.deepEqual((await get({report:1,quote:q.id,product:'mart'})).map(l=>l.pending),[3]);
+  const reserved=(await readState(db,user,2)).products.find(item=>item.id===p.id);
+  assert.deepEqual({stock:reserved.stock,reserved:reserved.reserved,available:reserved.available},{stock:3,reserved:3,available:0});
+  await assert.rejects(run('sale',{request_id:crypto.randomUUID(),lines:[{product_id:p.id,qty:1}],payments:[{method:'Efectivo',amount:5000}]}),/motivo obligatorio/);
   const dispatchReceipt=await deliveryReceipt(db,2,sale.delivery_id,false);
   assert.match(dispatchReceipt,/PRODUCTO\s+CANTIDAD/);
   assert.match(dispatchReceipt,/Martillo\s+2 und/);
@@ -380,9 +409,33 @@ test('D1 registra entregas concurrentes de una factura una sola vez y conserva s
   assert.equal(db.db.prepare('SELECT COUNT(*) n FROM sales').get().n,1);
   assert.equal(db.db.prepare('SELECT COUNT(*) n FROM payments').get().n,1);
   assert.equal(db.db.prepare('SELECT SUM(amount) n FROM payments').get().n,2500000);
-  assert.equal(db.db.prepare('SELECT SUM(qty) n FROM lots').get().n,1);
+  const released=(await readState(db,user,2)).products.find(item=>item.id===p.id);
+  assert.deepEqual({stock:released.stock,reserved:released.reserved,available:released.available},{stock:4,reserved:0,available:4});
+  assert.equal(db.db.prepare('SELECT SUM(qty) n FROM lots').get().n,4);
   assert.equal((await get({receipt:sale.delivery_id})).lines[0].pending,3);
   assert.equal((await get({receipt:committed[0].value.id})).lines[0].pending,0);
+});
+
+test('D1 libera una reserva devuelta sin aumentar la existencia física',async()=>{
+  const db=new SQLiteD1();
+  const migrations=new URL('../cloudflare/migrations/',import.meta.url);
+  for(const file of readdirSync(migrations).sort())db.db.exec(readFileSync(new URL(file,migrations),'utf8'));
+  db.db.exec("INSERT INTO users(id,username,name,password,role) VALUES(1,'admin','Operador','test','admin')");
+  const user={id:1,name:'Operador',role:'admin',businesses:'[2]'},run=(action,data)=>storeCommand(db,user,2,action,data);
+  await run('open_cash',{opening:100000});
+  const product=(await run('product',{sku:'RESERVA',name:'Material reservado',unit:'und',price:10000})).id;
+  await run('receive',{product_id:product,qty:5,cost:6000});
+  const quote=await run('quote',{valid_until:today(),lines:[{product_id:product,qty:4}]});
+  const prepared=await deliveryQuery(db,2,new URLSearchParams({quote:String(quote.id)}));
+  const sale=await run('sale',{quote_id:quote.id,quote_snapshot:prepared.snapshot,delivery_mode:'partial',deliveries:{[product]:1},request_id:crypto.randomUUID(),payments:[{method:'Efectivo',amount:40000}]});
+  const line=db.db.prepare('SELECT id FROM sale_lines WHERE sale_id=?').get(sale.id);
+  let state=(await readState(db,user,2)).products.find(item=>item.id===product);
+  assert.deepEqual({stock:state.stock,reserved:state.reserved,available:state.available},{stock:4,reserved:3,available:1});
+  await run('sale_return',{sale_id:sale.id,request_id:crypto.randomUUID(),method:'Efectivo',reason:'Ya no requiere dos unidades',lines:[{sale_line_id:line.id,qty:2}]});
+  state=(await readState(db,user,2)).products.find(item=>item.id===product);
+  assert.deepEqual({stock:state.stock,reserved:state.reserved,available:state.available},{stock:4,reserved:1,available:3});
+  assert.equal(db.db.prepare("SELECT COUNT(*) n FROM stock_moves WHERE kind='Devolución de venta'").get().n,0);
+  assert.equal(db.db.prepare('SELECT SUM(qty) n FROM inventory_reservation_releases').get().n,2);
 });
 
 
@@ -523,7 +576,7 @@ test('D1 separa servicios de terceros, recaudos y pagos sin inventario ni utilid
   db.db.exec("INSERT INTO users(id,username,name,password,role,businesses) VALUES(1,'admin','Operador','test','admin','[1,2]')");
   const user={id:1,name:'Operador',role:'admin',businesses:'[1,2]'},run=(action,data)=>storeCommand(db,user,1,action,data);
   const quoteProduct=await storeCommand(db,user,2,'product',{sku:'FLETE-COT',name:'Flete cotizado',unit:'und',price:0,fixed_price:false,third_party:true});
-  const quote=await storeCommand(db,user,2,'quote',{valid_until:today(),lines:[{product_id:quoteProduct.id,qty:1,price:50000}]});
+  const quote=await storeCommand(db,user,2,'quote',{valid_until:today(),lines:[{product_id:quoteProduct.id,qty:1,price:50000,third_party_name:'Conductor cotización'}]});
   const quoted=JSON.parse(db.db.prepare('SELECT lines FROM quotes WHERE id=?').get(quote.id).lines)[0];
   assert.deepEqual({third_party:quoted.third_party,track_inventory:quoted.track_inventory,fixed_price:quoted.fixed_price,total:quoted.total},{third_party:1,track_inventory:0,fixed_price:0,total:5000000});
   const product=await run('product',{sku:'TERCERO',name:'Transporte de tercero',unit:'und',price:0,fixed_price:false,track_inventory:true,third_party:true});
@@ -550,4 +603,84 @@ test('D1 separa servicios de terceros, recaudos y pagos sin inventario ni utilid
   assert.match(await receiptText(db,1,'sale',sale.id),/SERVICIO DE TERCERO/);
   await assert.rejects(run('third_party_payment',{...payload,request_id:crypto.randomUUID(),amount:7001}),/supera el saldo/);
   await assert.rejects(run('void_sale',{sale_id:sale.id,reason:'Intento inválido'}),/entregó dinero al tercero/);
+});
+
+test('Ferretería audita el uso autorizado de reservas sin liberar el despacho original',async()=>{
+  const db=new SQLiteD1(),migrations=new URL('../cloudflare/migrations/',import.meta.url);
+  for(const file of readdirSync(migrations).sort())db.db.exec(readFileSync(new URL(file,migrations),'utf8'));
+  db.db.exec("INSERT INTO users(id,username,name,password,role,businesses) VALUES(1,'admin','Operador','test','admin','[2]')");
+  const user={id:1,name:'Operador',role:'admin',businesses:'[2]'},run=(action,data)=>storeCommand(db,user,2,action,data);
+  await run('open_cash',{opening:500000});
+  const product=(await run('product',{sku:'RES-AUD',name:'Material reservado',unit:'und',price:10000})).id;
+  await run('receive',{product_id:product,qty:5,cost:6000});
+  const quote=await run('quote',{valid_until:today(),lines:[{product_id:product,qty:4}]});
+  const prepared=await deliveryQuery(db,2,new URLSearchParams({quote:String(quote.id)}));
+  await run('sale',{quote_id:quote.id,quote_snapshot:prepared.snapshot,delivery_mode:'pending',request_id:crypto.randomUUID(),payments:[{method:'Efectivo',amount:40000}]});
+  const laterQuote=await run('quote',{valid_until:today(),lines:[{product_id:product,qty:2}]});
+  const laterPrepared=await deliveryQuery(db,2,new URLSearchParams({quote:String(laterQuote.id)}));
+  assert.deepEqual({physical:laterPrepared.lines[0].stock,reserved:laterPrepared.lines[0].reserved,available:laterPrepared.lines[0].available},{physical:5,reserved:4,available:1});
+  const payload={request_id:crypto.randomUUID(),lines:[{product_id:product,qty:2}],payments:[{method:'Efectivo',amount:20000}]};
+  await assert.rejects(run('sale',payload),/motivo obligatorio/);
+  const sold=await run('sale',{...payload,request_id:crypto.randomUUID(),reservation_override_reason:'Cliente en obra requiere entrega inmediata'});
+  const audit=db.db.prepare('SELECT sale_id,product_id,qty,reason,user_id FROM inventory_reservation_uses WHERE sale_id=?').get(sold.id);
+  assert.deepEqual({...audit},{sale_id:sold.id,product_id:product,qty:1,reason:'Cliente en obra requiere entrega inmediata',user_id:1});
+  assert.equal(db.db.prepare('SELECT reserved FROM inventory_reservations WHERE product_id=?').get(product).reserved,4);
+  assert.equal(db.db.prepare('SELECT SUM(qty) stock FROM lots WHERE product_id=?').get(product).stock,3);
+  const catalog=(await readCatalog(db,2,{after:0,limit:90})).products.find(item=>item.id===product);
+  assert.deepEqual({stock:catalog.stock,reserved:catalog.reserved,available:catalog.available},{stock:3,reserved:4,available:0});
+});
+
+test('Ferretería registra paga e imprime un transporte sin duplicar egresos',async()=>{
+  const db=new SQLiteD1(),migrations=new URL('../cloudflare/migrations/',import.meta.url);
+  for(const file of readdirSync(migrations).sort())db.db.exec(readFileSync(new URL(file,migrations),'utf8'));
+  db.db.exec("INSERT INTO users(id,username,name,password,role,businesses) VALUES(1,'admin','Operador','test','admin','[2]')");
+  const user={id:1,name:'Operador',role:'admin',businesses:'[2]'},run=(action,data)=>storeCommand(db,user,2,action,data);
+  await run('open_cash',{opening:500000});
+  const product=(await run('product',{sku:'TRANSPORTE',name:'Servicio de transporte de terceros',unit:'und',price:0,fixed_price:false,third_party:true})).id;
+  const sale=await run('sale',{request_id:crypto.randomUUID(),lines:[{product_id:product,qty:1,price:12000,third_party_name:'Carlos Conductor'}],payments:[{method:'Efectivo',amount:12000}]});
+  let state=await transportState(db,user,2),service=state.services[0];
+  assert.deepEqual({sale_id:service.sale_id,provider:service.provider_name,amount:service.amount,status:service.status},{sale_id:sale.id,provider:'Carlos Conductor',amount:1200000,status:'Pendiente de pago'});
+  const request=crypto.randomUUID(),payment={id:service.id,origin:'Caja actual',method:'Efectivo',paid_at:today(),request_id:request};
+  const first=await transportCommand(db,user,2,'complete',payment),again=await transportCommand(db,user,2,'complete',payment);
+  assert.equal(first.id,again.id);
+  assert.equal(db.db.prepare("SELECT COUNT(*) n FROM cash_moves WHERE kind='Pago transporte tercero'").get().n,1);
+  state=await transportState(db,user,2);service=state.services[0];assert.equal(service.status,'Completado');
+  assert.match(await transportClearance(db,2,service.id),/PAZ Y SALVO · SERVICIO DE TRANSPORTE/);
+  assert.match(await receiptText(db,2,'sale',sale.id),/Carlos\s+Conductor/);
+  const line=db.db.prepare('SELECT id FROM sale_lines WHERE sale_id=?').get(sale.id);
+  await assert.rejects(run('sale_return',{request_id:crypto.randomUUID(),sale_id:sale.id,lines:[{sale_line_id:line.id,qty:1}],method:'Efectivo',reason:'Intento posterior al pago'}),/entregó dinero al tercero/);
+  await assert.rejects(run('third_party_payment',{request_id:crypto.randomUUID(),sale_id:sale.id,beneficiary:'Otro',amount:100,method:'Efectivo'}),/módulo Servicios de transporte/);
+});
+
+test('Ferretería recupera fletes históricos y permite conciliarlos sin crear egresos',async()=>{
+  const db=new SQLiteD1(),migrations=new URL('../cloudflare/migrations/',import.meta.url);
+  for(const file of readdirSync(migrations).sort())db.db.exec(readFileSync(new URL(file,migrations),'utf8'));
+  db.db.exec("INSERT INTO users(id,username,name,password,role,businesses) VALUES(1,'admin','Operador','test','admin','[2]')");
+  const user={id:1,name:'Operador',role:'admin',businesses:'[2]'},run=(action,data)=>storeCommand(db,user,2,action,data);
+  await run('open_cash',{opening:500000});
+  const product=(await run('product',{sku:'TRANSPORTE-HIST',name:'Flete histórico',unit:'und',price:0,fixed_price:false,third_party:true})).id;
+  const sale=await run('sale',{request_id:crypto.randomUUID(),lines:[{product_id:product,qty:1,price:35000,third_party_name:'Transportes del Norte'}],payments:[{method:'Efectivo',amount:35000}]});
+  db.db.prepare('DELETE FROM transport_services WHERE sale_id=?').run(sale.id);
+  assert.equal(db.db.prepare('SELECT COUNT(*) n FROM transport_services WHERE sale_id=?').get(sale.id).n,0);
+  let state=await transportState(db,user,2,{start:today(),end:today()});
+  assert.equal(state.services.length,1);
+  assert.equal(state.services[0].sale_id,sale.id);
+  assert.equal(state.services[0].sale_created,state.services[0].service_date);
+  await transportState(db,user,2,{start:today(),end:today()});
+  assert.equal(db.db.prepare('SELECT COUNT(*) n FROM transport_services WHERE sale_id=?').get(sale.id).n,1);
+  assert.equal((await transportState(db,user,2,{start:'2000-01-01',end:'2000-01-01'})).services.length,0);
+  const service=state.services[0],request=crypto.randomUUID(),payload={id:service.id,method:'Nequi',paid_at:today(),note:'Pagado antes de activar el módulo',request_id:request};
+  const first=await transportCommand(db,user,2,'complete_historical',payload),again=await transportCommand(db,user,2,'complete_historical',payload);
+  assert.equal(first.id,again.id);
+  assert.equal(db.db.prepare('SELECT COUNT(*) n FROM cash_moves').get().n,0);
+  assert.equal(db.db.prepare('SELECT COUNT(*) n FROM finance_movements').get().n,0);
+  state=await transportState(db,user,2,{start:today(),end:today()});
+  assert.equal(state.services[0].historical_payment,1);
+  assert.equal(state.services[0].origin,'Pagado anteriormente');
+  const clearance=await transportClearance(db,2,service.id);
+  assert.match(clearance,/Pagado anteriormente \(sin egreso\)/);
+  assert.match(clearance,/Pagado antes de activar el módulo/);
+  const current=await readState(db,user,2,{details:true});
+  assert.equal(current.cash.third_party_pending,0);
+  await assert.rejects(run('void_sale',{sale_id:sale.id,reason:'No debe anularse'}),/registró el pago/);
 });

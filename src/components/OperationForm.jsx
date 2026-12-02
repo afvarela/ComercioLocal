@@ -146,6 +146,7 @@ export default function OperationForm({
             required
             autoFocus={!config.allowPrice}
           />
+          {business===2&&p.third_party===1&&<Field name="third_party_name" label="Nombre del tercero o conductor" defaultValue={p.third_party_name||config.line?.third_party_name||""} required />}
           {p.unit === "g" && (
             <div className="gram-rate">
               {cop(p.price)} por {base(p.unit, p.price_basis)} (
@@ -219,7 +220,7 @@ export default function OperationForm({
           <div className="field wide">
             <label>Configuración comercial</label>
             <label className="check"><input type="checkbox" name="fixed_price" checked={fixedPrice} onChange={(event)=>setFixedPrice(event.target.checked)} /> Precio de venta fijo</label>
-            <label className="check"><input type="checkbox" name="third_party" checked={thirdParty} onChange={(event)=>{setThirdParty(event.target.checked);if(event.target.checked)setTrackInventory(false);}} /> Servicio de terceros</label>
+            <label className="check"><input type="checkbox" name="third_party" checked={thirdParty} onChange={(event)=>{setThirdParty(event.target.checked);if(event.target.checked)setTrackInventory(false);}} /> Servicio de transporte de terceros</label>
             {!fixedPrice&&<small className="muted">El cajero deberá indicar el precio al cotizar o facturar.</small>}
             {thirdParty&&<small className="muted">Se cobrará al cliente y entrará al medio de pago, pero no será ingreso ni utilidad propia.</small>}
           </div>
@@ -400,7 +401,7 @@ export default function OperationForm({
       submit = business === 2 ? "Guardar nota de devolución" : "Registrar devolución";
       if (business === 2) {
         body = returnLines.length ? <>
-          <Notice>Factura {saleNumber(config.sale || { number: 0 }, business)}. Marca los artículos recibidos e indica la cantidad. Los artículos que manejan inventario regresarán automáticamente a sus lotes.</Notice>
+          <Notice>Factura {saleNumber(config.sale || { number: 0 }, business)}. Marca los artículos e indica la cantidad. La parte pendiente de despacho libera su reserva sin aumentar la existencia; solo lo ya entregado regresa a sus lotes.</Notice>
           <div className="return-note-lines">
             <div className="return-note-head"><span>Devolver</span><span>Producto</span><span>Cantidad</span><span>Valor</span></div>
             {returnLines.map((line) => {
@@ -415,7 +416,7 @@ export default function OperationForm({
                   else delete next[line.id];
                   return next;
                 })} /><span className="sr-only">Devolver {line.name}</span></label>
-                <div><strong>{line.name}</strong><small>{line.track_inventory !== 0 ? "Reingresa al inventario" : "No maneja inventario"} · máximo {displayedAvailable} {line.unit}</small></div>
+                <div><strong>{line.name}</strong><small>{line.track_inventory !== 0 ? Number(line.pending_delivery || 0) > 0 ? `${qty(line.pending_delivery,line.unit)} ${line.unit} pendientes liberan reserva` : "Reingresa al inventario" : "No maneja inventario"} · máximo {displayedAvailable} {line.unit}</small></div>
                 <input aria-label={`Cantidad a devolver de ${line.name}`} name={`return_qty_${line.id}`} type="number" min={step} step={step} max={displayedAvailable} disabled={!checked} value={checked ? returnSelection[line.id] : ""} onChange={(event) => setReturnSelection((current) => ({ ...current, [line.id]: event.target.value }))} required={checked} />
                 <strong className="return-note-value">{cop(returnAmount(line, returnSelection[line.id]))}</strong>
               </div>;

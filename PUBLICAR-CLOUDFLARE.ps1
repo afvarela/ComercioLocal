@@ -15,6 +15,62 @@ function Invoke-Wrangler {
   & $Node $Wrangler @Arguments
   if ($LASTEXITCODE -ne 0) { throw "Wrangler terminó con código $LASTEXITCODE." }
 }
+function Test-D1Backup {
+  param([Parameter(Mandatory = $true)][string]$Path)
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+  $File = Get-Item -LiteralPath $Path
+  if ($File.Length -lt 20) { return $false }
+  $Header = [IO.File]::ReadAllText($File.FullName)
+  return $Header -match '(?im)^\s*(--|PRAGMA|CREATE|INSERT)'
+}
+function Export-D1Backup {
+  param(
+    [Parameter(Mandatory = $true)][string]$Output,
+    [Parameter(Mandatory = $true)][string[]]$Tables,
+    [int]$MaxAttempts = 3
+  )
+  $Arguments = @('d1', 'export', 'comercio-local', '--remote', '--output', $Output, '--config', 'cloudflare/wrangler.jsonc')
+  foreach ($Table in $Tables) { $Arguments += @('--table', $Table) }
+  for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
+    Remove-Item -LiteralPath $Output -Force -ErrorAction SilentlyContinue
+    Write-Host "Generando respaldo D1 (intento $Attempt de $MaxAttempts)..."
+    $PreviousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      $ExportOutput = & $Node $Wrangler @Arguments 2>&1
+      $ExitCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $PreviousErrorAction
+    }
+    $ExportOutput | ForEach-Object { Write-Host $_ }
+    if ($ExitCode -eq 0 -and (Test-D1Backup $Output)) { return }
+
+    # En ocasiones Cloudflare termina el proceso de Wrangler después de crear
+    # el export y entrega una URL R2 válida. Descargamos ese mismo respaldo sin
+    # volver a ejecutar ni modificar D1.
+    $ExportText = $ExportOutput | Out-String
+    $SignedUrl = [regex]::Match($ExportText, 'https://[^\s"'']+\.sql\?[^\s"'']+').Value
+    if ($SignedUrl) {
+      try {
+        Write-Host 'Wrangler no terminó la descarga. Recuperando el respaldo desde la URL temporal de Cloudflare...' -ForegroundColor Yellow
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $SignedUrl -OutFile $Output -UseBasicParsing -TimeoutSec 180
+        if (Test-D1Backup $Output) {
+          Write-Host 'Respaldo D1 recuperado y verificado correctamente.' -ForegroundColor Green
+          return
+        }
+      } catch {
+        Write-Host "No se pudo recuperar el respaldo temporal: $($_.Exception.Message)" -ForegroundColor Yellow
+      }
+    }
+    if ($Attempt -lt $MaxAttempts) {
+      $DelaySeconds = 5 * $Attempt
+      Write-Host "El respaldo no quedó completo. Reintentando en $DelaySeconds segundos..." -ForegroundColor Yellow
+      Start-Sleep -Seconds $DelaySeconds
+    }
+  }
+  throw 'Cloudflare no permitió descargar y verificar el respaldo D1. No se aplicaron migraciones ni se publicó nada.'
+}
 
 Write-Host '1/7 Construyendo la interfaz React...'
 $Esbuild = Join-Path $Project 'node_modules\@esbuild\win32-x64\esbuild.exe'
@@ -50,17 +106,13 @@ $SchemaText = [IO.File]::ReadAllText((Join-Path $Project 'schema.sql'))
 $BackupTables = [regex]::Matches($SchemaText, '(?im)^\s*CREATE TABLE IF NOT EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)') |
   ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 if (-not $BackupTables.Count) { throw 'No se encontraron tablas reales para respaldar D1.' }
-$PendingMigrationTables = @('cash_nequi_reviews', 'payment_corrections', 'customer_deposits', 'deposit_returns', 'deposit_applications', 'hardware_deliveries', 'hardware_delivery_lines', 'card_fee_settings', 'card_fee_transactions', 'card_cash_counts')
+$PendingMigrationTables = @('cash_nequi_reviews', 'payment_corrections', 'customer_deposits', 'deposit_returns', 'deposit_applications', 'hardware_deliveries', 'hardware_delivery_lines', 'card_fee_settings', 'card_fee_transactions', 'card_cash_counts', 'inventory_reservation_uses', 'transport_services', 'transport_service_payments', 'transport_historical_payments')
 $PreMigrationTables = @($BackupTables | Where-Object { $_ -notin $PendingMigrationTables })
-$BackupArguments = @('d1', 'export', 'comercio-local', '--remote', '--output', $D1Backup, '--config', 'cloudflare/wrangler.jsonc')
-foreach ($Table in $PreMigrationTables) { $BackupArguments += @('--table', $Table) }
-Invoke-Wrangler @BackupArguments
+Export-D1Backup -Output $D1Backup -Tables $PreMigrationTables
 Write-Host "Respaldo D1 creado: $D1Backup"
 Invoke-Wrangler d1 migrations apply comercio-local --remote --config cloudflare/wrangler.jsonc
 $PostMigrationBackup = Join-Path $BackupDirectory ('comercio-local-despues-migracion-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.sql')
-$PostBackupArguments = @('d1', 'export', 'comercio-local', '--remote', '--output', $PostMigrationBackup, '--config', 'cloudflare/wrangler.jsonc')
-foreach ($Table in $BackupTables) { $PostBackupArguments += @('--table', $Table) }
-Invoke-Wrangler @PostBackupArguments
+Export-D1Backup -Output $PostMigrationBackup -Tables $BackupTables
 Write-Host "Respaldo D1 posterior a migraciones creado: $PostMigrationBackup"
 $ImportMarker = Join-Path $Project 'data\.cloud-imported'
 if ($ImportarDatosLocales -and -not (Test-Path $ImportMarker)) {

@@ -90,7 +90,7 @@ class CommerceTests(unittest.TestCase):
             'price': 0, 'fixed_price': False, 'third_party': True,
         }, 2)['id']
         quote = self.run_cmd('quote', {
-            'valid_until': today(), 'lines': [{'product_id': quote_product, 'qty': 1, 'price': 50000}],
+            'valid_until': today(), 'lines': [{'product_id': quote_product, 'qty': 1, 'price': 50000, 'third_party_name': 'Conductor cotización'}],
         }, 2)
         with self.store.connect() as db:
             quoted = json.loads(db.execute('SELECT lines FROM quotes WHERE id=?', (quote['id'],)).fetchone()['lines'])[0]
@@ -144,6 +144,74 @@ class CommerceTests(unittest.TestCase):
             })
         with self.assertRaisesRegex(ValueError, 'entregó dinero al tercero'):
             self.run_cmd('void_sale', {'sale_id': sale['id'], 'reason': 'Intento inválido'})
+
+    def test_hardware_transport_service_payment_and_clearance_are_idempotent(self):
+        import transport
+
+        self.run_cmd('open_cash', {'opening': 500000}, 2)
+        product = self.run_cmd('product', {
+            'sku': 'TRANSPORTE-TEST', 'name': 'Servicio de transporte de terceros',
+            'unit': 'und', 'price': 0, 'fixed_price': False, 'third_party': True,
+        }, 2)['id']
+        sale = self.run_cmd('sale', {
+            'request_id': uuid.uuid4().hex,
+            'lines': [{'product_id': product, 'qty': 1, 'price': 12000, 'third_party_name': 'Carlos Conductor'}],
+            'payments': [{'method': 'Efectivo', 'amount': 12000}],
+        }, 2)
+        service = transport.state(self.store, self.u, 2)['services'][0]
+        self.assertEqual((service['sale_id'], service['provider_name'], service['status']), (sale['id'], 'Carlos Conductor', 'Pendiente de pago'))
+        request = uuid.uuid4().hex
+        payment = {'id': service['id'], 'origin': 'Caja actual', 'method': 'Efectivo', 'paid_at': today(), 'request_id': request}
+        first = transport.command(self.store, self.u, 2, 'complete', payment)
+        second = transport.command(self.store, self.u, 2, 'complete', payment)
+        self.assertEqual(first['id'], second['id'])
+        self.assertIn('PAZ Y SALVO · SERVICIO DE TRANSPORTE', transport.clearance(self.store, 2, service['id']))
+        self.assertIn('Carlos Conductor', self.store.receipt_text(2, 'sale', sale['id']))
+        with self.store.connect() as db:
+            line = self.store.one(db, 'SELECT id FROM sale_lines WHERE sale_id=?', (sale['id'],))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM cash_moves WHERE kind='Pago transporte tercero'").fetchone()[0], 1)
+        with self.assertRaisesRegex(ValueError, 'entregó dinero al tercero'):
+            self.run_cmd('sale_return', {'request_id': uuid.uuid4().hex, 'sale_id': sale['id'], 'lines': [{'sale_line_id': line['id'], 'qty': 1}], 'method': 'Efectivo', 'reason': 'Intento posterior al pago'}, 2)
+        with self.assertRaisesRegex(ValueError, 'módulo Servicios de transporte'):
+            self.run_cmd('third_party_payment', {'request_id': uuid.uuid4().hex, 'sale_id': sale['id'], 'beneficiary': 'Otro', 'amount': 100, 'method': 'Efectivo'}, 2)
+
+    def test_historical_transport_is_recovered_and_completed_without_outflow(self):
+        import transport
+
+        self.run_cmd('open_cash', {'opening': 500000}, 2)
+        product = self.run_cmd('product', {
+            'sku': 'TRANSPORTE-HIST', 'name': 'Flete histórico', 'unit': 'und',
+            'price': 0, 'fixed_price': False, 'third_party': True,
+        }, 2)['id']
+        sale = self.run_cmd('sale', {
+            'request_id': uuid.uuid4().hex,
+            'lines': [{'product_id': product, 'qty': 1, 'price': 35000, 'third_party_name': 'Transportes del Norte'}],
+            'payments': [{'method': 'Efectivo', 'amount': 35000}],
+        }, 2)
+        with self.store.connect() as db:
+            db.execute('DELETE FROM transport_services WHERE sale_id=?', (sale['id'],))
+        state = transport.state(self.store, self.u, 2, today(), today())
+        self.assertEqual(len(state['services']), 1)
+        service = state['services'][0]
+        self.assertEqual((service['sale_id'], service['sale_created']), (sale['id'], service['service_date']))
+        self.assertEqual(len(transport.state(self.store, self.u, 2, today(), today())['services']), 1)
+        self.assertEqual(transport.state(self.store, self.u, 2, '2000-01-01', '2000-01-01')['services'], [])
+        request = uuid.uuid4().hex
+        data = {'id': service['id'], 'method': 'Nequi', 'paid_at': today(), 'note': 'Pagado antes de activar el módulo', 'request_id': request}
+        first = transport.command(self.store, self.u, 2, 'complete_historical', data)
+        second = transport.command(self.store, self.u, 2, 'complete_historical', data)
+        self.assertEqual(first['id'], second['id'])
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM cash_moves WHERE business_id=2').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM finance_movements WHERE business_id=2').fetchone()[0], 0)
+        updated = transport.state(self.store, self.u, 2, today(), today())['services'][0]
+        self.assertEqual((updated['status'], updated['historical_payment'], updated['origin']), ('Completado', 1, 'Pagado anteriormente'))
+        clearance = transport.clearance(self.store, 2, service['id'])
+        self.assertIn('Pagado anteriormente (sin egreso)', clearance)
+        self.assertIn('Pagado antes de activar el módulo', clearance)
+        self.assertEqual(self.store.state(self.u, 2)['cash']['third_party_pending'], 0)
+        with self.assertRaisesRegex(ValueError, 'registró el pago'):
+            self.run_cmd('void_sale', {'sale_id': sale['id'], 'reason': 'No debe anularse'}, 2)
 
     def test_sales_history_real_profit_uses_historical_cost_and_returns(self):
         product = self.product('Producto rentable', price=5000)
@@ -359,6 +427,8 @@ class CommerceTests(unittest.TestCase):
             self.run_cmd('sale', checkout, 2)
         self.assertEqual(get(quote=quote['id'])['lines'][0]['stock'], 1500)
         self.assertFalse(get())
+        self.lot(p, 1, 400, b=2)
+        self.lot(other, 2, 100, b=2)
         checkout['deliveries'].pop(str(other))
         sale = self.run_cmd('sale', checkout, 2)
         self.assertEqual(self.run_cmd('sale', checkout, 2)['delivery_id'], sale['delivery_id'])
@@ -404,7 +474,7 @@ class CommerceTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT COUNT(*) FROM receivables WHERE sale_id=?',(sid,)).fetchone()[0], 0)
             self.assertEqual(db.execute('SELECT COUNT(*),SUM(qty) FROM hardware_delivery_lines').fetchone()[:], (4,2502))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM stock_moves WHERE kind='Despacho de venta'").fetchone()[0],4)
-            self.assertEqual(db.execute('SELECT SUM(qty) FROM lots WHERE product_id=?',(p,)).fetchone()[0],1000)
+            self.assertEqual(db.execute('SELECT SUM(qty) FROM lots WHERE product_id=?',(p,)).fetchone()[0],2000)
         with self.assertRaisesRegex(ValueError, 'ferretería'):
             dispatch.query(self.store,1,{})
 
@@ -413,6 +483,7 @@ class CommerceTests(unittest.TestCase):
 
         p = self.product('Tuerca', price=200, b=2)
         self.lot(p, 3, 100, b=2)
+        self.lot(p, 2, 100, b=2)
         self.run_cmd('open_cash', {'opening': 0}, 2)
         customer = self.run_cmd('customer', {'name': 'Cliente de prueba'}, 2)['id']
         quote = self.run_cmd('quote', {'customer_id': customer, 'valid_until': today(),
@@ -427,7 +498,7 @@ class CommerceTests(unittest.TestCase):
         self.run_cmd('void_sale', {'sale_id':sale['id'],'reason':'Cliente canceló'}, 2)
         self.assertFalse(dispatch.query(self.store,2,{}))
         with self.store.connect() as db:
-            self.assertEqual(db.execute('SELECT SUM(qty) FROM lots WHERE product_id=?',(p,)).fetchone()[0],3)
+            self.assertEqual(db.execute('SELECT SUM(qty) FROM lots WHERE product_id=?',(p,)).fetchone()[0],5)
             self.assertEqual(db.execute('SELECT status,balance FROM receivables WHERE sale_id=?',(sale['id'],)).fetchone()[:],('Anulado',0))
 
     def test_business_separation_and_quote(self):

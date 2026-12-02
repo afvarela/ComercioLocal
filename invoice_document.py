@@ -37,9 +37,10 @@ def invoice_html(business, sale):
     customer = sale.get("customer") or {}
     rows = []
     for index, line in enumerate(sale.get("lines") or [], 1):
+        detail = " · ".join(part for part in (str(line.get('sku') or ''), str(line.get('description') or ''), f"Conductor / tercero: {line.get('third_party_name')}" if line.get('third_party_name') else '') if part)
         rows.append(
             f"<tr><td>{index}</td><td><b>{e(line.get('name'))}</b>"
-            f"<small>{e(line.get('sku'))} · {e(line.get('description'))}</small></td>"
+            f"<small>{e(detail)}</small></td>"
             f"<td class='num'>{e(quantity_label(line))}</td><td>{e(line.get('unit'))}</td>"
             f"<td class='num'>{e(money(line.get('price')))} / {e(price_unit(line))}</td>"
             f"<td class='num'><b>{e(money(line.get('total')))}</b></td></tr>"
@@ -151,7 +152,8 @@ def _designed_pdf(business, sale):
         text(48, y - 12, 8, index)
         for name_index, part in enumerate(names):
             text(68, y - 11 - name_index * 10, 8, part, name_index == 0)
-        text(68, y - 11 - len(names) * 10, 7, f"{item.get('sku') or ''} - {item.get('description') or ''}")
+        detail = " - ".join(part for part in (str(item.get('sku') or ''), str(item.get('description') or ''), f"Tercero: {item.get('third_party_name')}" if item.get('third_party_name') else '') if part)
+        text(68, y - 11 - len(names) * 10, 7, detail)
         text(340, y - 12, 8, quantity_label(item))
         text(385, y - 12, 8, item.get("unit"))
         text(430, y - 12, 8, f"{money(item.get('price'))}/{price_unit(item)}")

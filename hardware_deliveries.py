@@ -28,14 +28,21 @@ def query(store, b, params):
         if param('quote') and not param('report'):
             quote = store.scoped(db, 'quotes', int(param('quote')), b)
             require(not quote['converted_sale'] and quote['valid_until'] >= today(), 'Cotización vencida o facturada')
-            fields = ('product_id','name','sku','qty','unit','price','price_basis','total','track_inventory','fixed_price','third_party')
-            lines = [{k: (line.get(k, 1) if k in ('track_inventory','fixed_price') else line.get(k,0) if k=='third_party' else line[k]) for k in fields} for line in json.loads(quote['lines'])]
+            fields = ('product_id','name','sku','qty','unit','price','price_basis','total','track_inventory','fixed_price','third_party','third_party_name')
+            lines = [{k: (line.get(k, 1) if k in ('track_inventory','fixed_price') else line.get(k,0) if k=='third_party' else line.get(k,'') if k=='third_party_name' else line[k]) for k in fields} for line in json.loads(quote['lines'])]
             for line in lines:
                 line['track_inventory'] = 0 if line.get('track_inventory') == 0 else 1
                 if line['product_id'] and line['track_inventory']:
-                    line['stock'] = store.one(db, STOCK, (line['product_id'], today()))['qty']
+                    physical = store.one(db, STOCK, (line['product_id'], today()))['qty']
+                    reservation = store.one(db, 'SELECT reserved FROM inventory_reservations WHERE business_id=2 AND product_id=?', (line['product_id'],))
+                    reserved = reservation['reserved'] if reservation else 0
+                    line['stock'] = physical
+                    line['reserved'] = reserved
+                    line['available'] = max(0, physical - reserved)
                 elif line['product_id']:
                     line['stock'] = line['qty']
+                    line['reserved'] = 0
+                    line['available'] = line['qty']
             return dict(id=quote['id'], total=quote['total'], customer_id=quote['customer_id'],
                         snapshot=quote_snapshot(quote), lines=lines)
         if param('id'):
@@ -107,6 +114,16 @@ def record(store, db, user, sale, lines, extras, number, request):
     from server import amount, now, require, today
 
     created = now()
+    if number == 1:
+        for line in (item for item in lines if item.get('track_inventory', 1)):
+            physical = store.one(db, STOCK, (line['product_id'], today()))['qty']
+            row = store.one(db, 'SELECT reserved FROM inventory_reservations WHERE business_id=2 AND product_id=?', (line['product_id'],))
+            reserved = row['reserved'] if row else 0
+            available = max(0, physical - reserved)
+            require(line['qty'] <= physical, f"Existencias insuficientes: {line['name']}. Existencia física: {physical}")
+            if line['qty'] > available:
+                require(sale.get('reservation_override_reason'), 'Escriba el motivo obligatorio para utilizar inventario reservado')
+                line['reservation_used'] = line['qty'] - available
     business = store.one(db, 'SELECT name,nit,address,phone FROM businesses WHERE id=2')
     customer = store.scoped(db, 'customers', sale['customer_id'], 2) if sale['customer_id'] else None
     snapshot = dict(business=business, customer={k: customer[k] for k in ('name', 'document', 'phone')}
@@ -120,6 +137,10 @@ def record(store, db, user, sale, lines, extras, number, request):
     did = db.execute("""INSERT INTO hardware_deliveries(sale_id,number,request_id,created,user_id,receipt,pending_count,has_delivered)
                          VALUES(?,?,?,?,?,?,?,?)""",
                      (sale['id'], number, request, created, user['id'], json.dumps(snapshot), pending_count, has_delivered)).lastrowid
+    if number == 1:
+        for line in (item for item in lines if item.get('reservation_used', 0) > 0):
+            db.execute('INSERT INTO inventory_reservation_uses(business_id,sale_id,sale_line_id,product_id,qty,reason,user_id,created,request_id) VALUES(2,?,?,?,?,?,?,?,?)',
+                       (sale['id'],line['id'],line['product_id'],line['reservation_used'],sale['reservation_override_reason'],user['id'],created,f'{request}:reservation:{line["product_id"]}'))
     cost = 0
     for line in lines:
         delivered = line['deliver']

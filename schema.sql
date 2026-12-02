@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS quotes(id INTEGER PRIMARY KEY, business_id INTEGER NO
 CREATE TABLE IF NOT EXISTS sales(id INTEGER PRIMARY KEY, business_id INTEGER NOT NULL REFERENCES businesses(id), number INTEGER NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id), cash_id INTEGER NOT NULL REFERENCES cash_sessions(id), customer_id INTEGER REFERENCES customers(id), created TEXT NOT NULL, total INTEGER NOT NULL, third_party_total INTEGER NOT NULL DEFAULT 0, cost INTEGER NOT NULL, debt INTEGER NOT NULL DEFAULT 0, original_debt INTEGER NOT NULL DEFAULT 0, due TEXT, status TEXT NOT NULL DEFAULT 'active', void_reason TEXT, request_id TEXT NOT NULL, quote_id INTEGER REFERENCES quotes(id), cash_received INTEGER NOT NULL DEFAULT 0, change_given INTEGER NOT NULL DEFAULT 0, UNIQUE(business_id,number), UNIQUE(business_id,request_id));
 CREATE INDEX IF NOT EXISTS idx_sales_business_date ON sales(business_id,created);
 CREATE INDEX IF NOT EXISTS idx_sales_cash_status ON sales(cash_id,status);
-CREATE TABLE IF NOT EXISTS sale_lines(id INTEGER PRIMARY KEY, sale_id INTEGER NOT NULL REFERENCES sales(id), product_id INTEGER NOT NULL REFERENCES products(id), name TEXT NOT NULL, sku TEXT NOT NULL, unit TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0), price INTEGER NOT NULL, total INTEGER NOT NULL, cost INTEGER NOT NULL, allocations TEXT NOT NULL, third_party INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS sale_lines(id INTEGER PRIMARY KEY, sale_id INTEGER NOT NULL REFERENCES sales(id), product_id INTEGER NOT NULL REFERENCES products(id), name TEXT NOT NULL, sku TEXT NOT NULL, unit TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0), price INTEGER NOT NULL, total INTEGER NOT NULL, cost INTEGER NOT NULL, allocations TEXT NOT NULL, third_party INTEGER NOT NULL DEFAULT 0, third_party_name TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS unregistered_options(id INTEGER PRIMARY KEY, business_id INTEGER NOT NULL REFERENCES businesses(id), name TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(business_id,name));
 INSERT OR IGNORE INTO unregistered_options(business_id,name) SELECT id,'OTROS' FROM businesses;
 INSERT OR IGNORE INTO unregistered_options(business_id,name) SELECT id,'DULCES DETAL' FROM businesses WHERE id=1;
@@ -43,15 +43,39 @@ CREATE TABLE IF NOT EXISTS sales_returns(id INTEGER PRIMARY KEY, business_id INT
 CREATE TABLE IF NOT EXISTS sales_return_lines(id INTEGER PRIMARY KEY, return_id INTEGER NOT NULL REFERENCES sales_returns(id), sale_line_id INTEGER REFERENCES sale_lines(id), product_id INTEGER NOT NULL REFERENCES products(id), qty INTEGER NOT NULL, price INTEGER NOT NULL, price_basis INTEGER NOT NULL DEFAULT 1000, total INTEGER NOT NULL, cost INTEGER NOT NULL, restock INTEGER NOT NULL DEFAULT 1);
 CREATE INDEX IF NOT EXISTS idx_sales_returns_sale ON sales_returns(sale_id);
 CREATE INDEX IF NOT EXISTS idx_sales_return_lines_return ON sales_return_lines(return_id);
+CREATE INDEX IF NOT EXISTS idx_sales_return_lines_sale_line ON sales_return_lines(sale_line_id);
 CREATE TABLE IF NOT EXISTS third_party_collections(id INTEGER PRIMARY KEY, business_id INTEGER NOT NULL REFERENCES businesses(id), sale_id INTEGER NOT NULL REFERENCES sales(id), cash_id INTEGER NOT NULL REFERENCES cash_sessions(id), method TEXT NOT NULL, amount INTEGER NOT NULL CHECK(amount>0), created TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_third_party_collections_sale ON third_party_collections(sale_id);
 CREATE TABLE IF NOT EXISTS third_party_payments(id INTEGER PRIMARY KEY, business_id INTEGER NOT NULL REFERENCES businesses(id), sale_id INTEGER NOT NULL REFERENCES sales(id), cash_id INTEGER NOT NULL REFERENCES cash_sessions(id), beneficiary TEXT NOT NULL, amount INTEGER NOT NULL CHECK(amount>0), method TEXT NOT NULL, created TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id), note TEXT NOT NULL DEFAULT '', request_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'confirmed', UNIQUE(business_id,request_id));
 CREATE INDEX IF NOT EXISTS idx_third_party_payments_sale ON third_party_payments(sale_id,status);
+CREATE TABLE IF NOT EXISTS inventory_reservation_uses(id INTEGER PRIMARY KEY,business_id INTEGER NOT NULL REFERENCES businesses(id),sale_id INTEGER NOT NULL REFERENCES sales(id),sale_line_id INTEGER NOT NULL REFERENCES sale_lines(id),product_id INTEGER NOT NULL REFERENCES products(id),qty INTEGER NOT NULL CHECK(qty>0),reason TEXT NOT NULL,user_id INTEGER NOT NULL REFERENCES users(id),created TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE);
+CREATE INDEX IF NOT EXISTS idx_inventory_reservation_uses_product ON inventory_reservation_uses(business_id,product_id,created);
+CREATE TABLE IF NOT EXISTS transport_services(id INTEGER PRIMARY KEY,business_id INTEGER NOT NULL REFERENCES businesses(id),sale_id INTEGER NOT NULL REFERENCES sales(id),sale_line_id INTEGER NOT NULL UNIQUE REFERENCES sale_lines(id),service_date TEXT NOT NULL,customer_name TEXT NOT NULL,provider_name TEXT NOT NULL,amount INTEGER NOT NULL CHECK(amount>0),status TEXT NOT NULL DEFAULT 'Pendiente de pago' CHECK(status IN ('Pendiente de pago','Completado','Cancelado')),created_by INTEGER NOT NULL REFERENCES users(id),created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_transport_services_business_status ON transport_services(business_id,status,service_date,id);
+CREATE TABLE IF NOT EXISTS transport_service_payments(id INTEGER PRIMARY KEY,business_id INTEGER NOT NULL REFERENCES businesses(id),service_id INTEGER NOT NULL UNIQUE REFERENCES transport_services(id),amount INTEGER NOT NULL CHECK(amount>0),origin TEXT NOT NULL CHECK(origin IN ('Caja actual','Banco de dinero')),method TEXT NOT NULL,account_id INTEGER REFERENCES finance_accounts(id),cash_id INTEGER REFERENCES cash_sessions(id),paid_at TEXT NOT NULL,user_id INTEGER NOT NULL REFERENCES users(id),finance_movement_id INTEGER REFERENCES finance_movements(id),cash_move_id INTEGER REFERENCES cash_moves(id),request_id TEXT NOT NULL UNIQUE);
+CREATE INDEX IF NOT EXISTS idx_transport_service_payments_business ON transport_service_payments(business_id,paid_at,id);
+
+CREATE TABLE IF NOT EXISTS transport_historical_payments(
+  id INTEGER PRIMARY KEY,
+  business_id INTEGER NOT NULL REFERENCES businesses(id),
+  service_id INTEGER NOT NULL UNIQUE REFERENCES transport_services(id),
+  amount INTEGER NOT NULL CHECK(amount>0),
+  method TEXT NOT NULL,
+  paid_at TEXT NOT NULL,
+  note TEXT NOT NULL,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  request_id TEXT NOT NULL UNIQUE
+);
+CREATE INDEX IF NOT EXISTS idx_transport_historical_payments_business ON transport_historical_payments(business_id,paid_at,id);
 CREATE TABLE IF NOT EXISTS document_emails(id INTEGER PRIMARY KEY, business_id INTEGER NOT NULL REFERENCES businesses(id), kind TEXT NOT NULL CHECK(kind IN ('sale','quote')), document_id INTEGER NOT NULL, recipient TEXT NOT NULL, created TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', error TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS collections(id INTEGER PRIMARY KEY, business_id INTEGER NOT NULL REFERENCES businesses(id), customer_id INTEGER NOT NULL REFERENCES customers(id), cash_id INTEGER NOT NULL REFERENCES cash_sessions(id), user_id INTEGER NOT NULL REFERENCES users(id), created TEXT NOT NULL, amount INTEGER NOT NULL, method TEXT NOT NULL, reference TEXT NOT NULL DEFAULT '', request_id TEXT NOT NULL UNIQUE, payment_id INTEGER REFERENCES payments(id));
 CREATE TABLE IF NOT EXISTS collection_allocations(id INTEGER PRIMARY KEY, collection_id INTEGER NOT NULL REFERENCES collections(id), receivable_id INTEGER NOT NULL REFERENCES receivables(id), sale_id INTEGER NOT NULL REFERENCES sales(id), amount INTEGER NOT NULL, balance_after INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_collections_customer_date ON collections(business_id,customer_id,created);
 CREATE INDEX IF NOT EXISTS idx_collections_cash_method ON collections(business_id,cash_id,method);
+CREATE INDEX IF NOT EXISTS idx_collections_business_date ON collections(business_id,created,id);
+CREATE INDEX IF NOT EXISTS idx_sales_returns_business_date ON sales_returns(business_id,created,id);
+CREATE INDEX IF NOT EXISTS idx_email_queue_business_id ON email_queue(business_id,id);
 CREATE TABLE IF NOT EXISTS payment_corrections(id INTEGER PRIMARY KEY,business_id INTEGER NOT NULL REFERENCES businesses(id),collection_id INTEGER NOT NULL REFERENCES collections(id),original_payment_id INTEGER REFERENCES payments(id),original_cash_id INTEGER NOT NULL REFERENCES cash_sessions(id),adjustment_cash_id INTEGER NOT NULL REFERENCES cash_sessions(id),user_id INTEGER NOT NULL REFERENCES users(id),created TEXT NOT NULL,amount INTEGER NOT NULL,old_method TEXT NOT NULL,new_method TEXT NOT NULL,reason TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE);
 CREATE INDEX IF NOT EXISTS idx_payment_corrections_business_date ON payment_corrections(business_id,created);
 CREATE TABLE IF NOT EXISTS customer_deposits(id INTEGER PRIMARY KEY,business_id INTEGER NOT NULL REFERENCES businesses(id),number INTEGER NOT NULL,customer_id INTEGER NOT NULL REFERENCES customers(id),cash_id INTEGER NOT NULL REFERENCES cash_sessions(id),user_id INTEGER NOT NULL REFERENCES users(id),created TEXT NOT NULL,original_amount INTEGER NOT NULL,returned_amount INTEGER NOT NULL DEFAULT 0,balance INTEGER NOT NULL,received_method TEXT NOT NULL,product_note TEXT NOT NULL DEFAULT '',description TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'Pendiente' CHECK(status IN ('Pendiente','Parcial','Devuelto','Aplicado')),request_id TEXT NOT NULL,UNIQUE(business_id,number),UNIQUE(business_id,request_id));
@@ -215,10 +239,16 @@ CREATE TABLE IF NOT EXISTS hardware_delivery_lines (
   PRIMARY KEY(delivery_id, sale_line_id)
 );
 CREATE INDEX IF NOT EXISTS idx_hardware_delivery_sale_line ON hardware_delivery_lines(sale_line_id);
+CREATE TABLE IF NOT EXISTS inventory_reservation_releases (
+  return_line_id INTEGER PRIMARY KEY REFERENCES sales_return_lines(id) ON DELETE CASCADE,
+  sale_line_id INTEGER NOT NULL REFERENCES sale_lines(id) ON DELETE CASCADE,
+  qty INTEGER NOT NULL CHECK(qty > 0)
+);
+CREATE INDEX IF NOT EXISTS idx_inventory_reservation_releases_sale_line ON inventory_reservation_releases(sale_line_id);
 CREATE VIEW IF NOT EXISTS hardware_delivery_quantities AS
 SELECT l.id, l.sale_id, l.product_id, l.name, l.sku, l.unit, l.qty, l.price, l.price_basis, l.total,
        COALESCE(SUM(d.qty),0) AS delivered,
-       CASE WHEN p.track_inventory=0 THEN 0 ELSE l.qty - COALESCE(SUM(d.qty),0) END AS pending
+       CASE WHEN p.track_inventory=0 THEN 0 ELSE MAX(0,l.qty - COALESCE(SUM(d.qty),0) - COALESCE((SELECT SUM(rr.qty) FROM inventory_reservation_releases rr WHERE rr.sale_line_id=l.id),0)) END AS pending
 FROM sale_lines l JOIN products p ON p.id=l.product_id JOIN hardware_deliveries initial ON initial.sale_id=l.sale_id AND initial.number=1
 LEFT JOIN hardware_delivery_lines d ON d.sale_line_id=l.id
 GROUP BY l.id;
@@ -226,9 +256,10 @@ CREATE INDEX IF NOT EXISTS idx_hardware_delivery_initial ON hardware_deliveries(
 CREATE VIEW IF NOT EXISTS hardware_delivery_sales AS
 SELECT s.id,s.number,s.quote_id,s.created,s.total,s.debt,s.status,
        COALESCE(c.name,'Consumidor final') AS customer,c.document,c.phone,
-       initial.id AS initial_delivery_id,latest.number AS version,latest.pending_count,
+       initial.id AS initial_delivery_id,latest.number AS version,
+       (SELECT COUNT(*) FROM hardware_delivery_quantities q WHERE q.sale_id=s.id AND q.pending>0) AS pending_count,
        CASE WHEN s.status='void' THEN 'Anulada'
-            WHEN latest.pending_count=0 THEN 'Entregada completamente'
+            WHEN NOT EXISTS(SELECT 1 FROM hardware_delivery_quantities q WHERE q.sale_id=s.id AND q.pending>0) THEN 'Entregada completamente'
             WHEN latest.has_delivered=1 THEN 'Parcialmente entregada'
             ELSE 'Pendiente de entrega' END AS dispatch_status
 FROM hardware_deliveries initial JOIN sales s ON s.id=initial.sale_id
@@ -237,6 +268,20 @@ JOIN hardware_deliveries latest ON latest.id=(
 )
 LEFT JOIN customers c ON c.id=s.customer_id
 WHERE initial.number=1 AND s.business_id=2;
+CREATE VIEW IF NOT EXISTS inventory_reservations AS
+SELECT s.business_id,q.product_id,SUM(q.pending) AS reserved
+FROM hardware_delivery_quantities q JOIN sales s ON s.id=q.sale_id
+WHERE s.status='active' AND q.pending>0
+GROUP BY s.business_id,q.product_id;
+CREATE TRIGGER IF NOT EXISTS inventory_reservation_catalog_delivery AFTER INSERT ON hardware_deliveries BEGIN
+  INSERT INTO catalog_changes(business_id,product_id) SELECT s.business_id,l.product_id FROM sale_lines l JOIN sales s ON s.id=l.sale_id WHERE l.sale_id=NEW.sale_id;
+END;
+CREATE TRIGGER IF NOT EXISTS inventory_reservation_catalog_release AFTER INSERT ON inventory_reservation_releases BEGIN
+  INSERT INTO catalog_changes(business_id,product_id) SELECT s.business_id,l.product_id FROM sale_lines l JOIN sales s ON s.id=l.sale_id WHERE l.id=NEW.sale_line_id;
+END;
+CREATE TRIGGER IF NOT EXISTS inventory_reservation_catalog_sale_status AFTER UPDATE OF status ON sales WHEN OLD.status<>NEW.status BEGIN
+  INSERT INTO catalog_changes(business_id,product_id) SELECT NEW.business_id,l.product_id FROM sale_lines l WHERE l.sale_id=NEW.id AND EXISTS(SELECT 1 FROM hardware_deliveries d WHERE d.sale_id=NEW.id AND d.number=1);
+END;
 
 CREATE TABLE IF NOT EXISTS card_fee_settings(
   id INTEGER PRIMARY KEY,

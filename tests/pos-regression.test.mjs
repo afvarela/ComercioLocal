@@ -7,6 +7,7 @@ import { validateInventoryQuantity } from "../src/lib/cartInventory.js";
 import { accountStatementHtml } from "../src/lib/printer.js";
 
 const product = { id: 7, name: "Arroz", unit: "und", available: 3 };
+const source = (path) => fs.readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 
 test("el indicador de conexión vuelve a consultar D1 aunque no haya operaciones pendientes", () => {
   const source = fs.readFileSync(new URL("../src/App.jsx", import.meta.url), "utf8");
@@ -225,12 +226,12 @@ test("Banco recibe cierres y las facturas permiten edición y pagos divididos", 
   assert.match(cloud, /syncBankClosures/);
   assert.match(local, /action=='invoice_edit'/);
   assert.match(cloud, /action==='invoice_edit'/);
-  assert.match(page, /\["bank","Banco"\]/);
+  assert.match(page, /\[\s*"bank",\s*"Banco"\s*\]/);
   assert.match(page, /Ventas y abonos trasladados después del cierre/);
   assert.match(page, /Gastos \/ salidas/);
   assert.match(page, /Facturas registradas/);
-  assert.match(page, /Puedes dividir el valor entre Efectivo, Nequi y Bancolombia/);
-  assert.match(page, /type:"invoice_edit"/);
+  assert.match(page, /Puedes dividir el valor entre\s+Efectivo, Nequi y Bancolombia/);
+  assert.match(page, /type:\s*"invoice_edit"/);
   assert.match(migration, /UNIQUE\(business_id,cash_id\)/);
 });
 
@@ -491,4 +492,28 @@ test("Ventas y recibos agrupa acciones por fila y el POS conserva sus botones se
   assert.match(pages, /className="return-note-link"/);
   assert.match(css, /\.sale-actions-select/);
   assert.match(css, /\.return-note-link/);
+});
+
+test("Ventas y recibos usa una consulta dedicada rápida y paginada", () => {
+  const source = (path) => fs.readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+  const app = source("src/App.jsx"), pages = source("src/pages/AdminPages.jsx"), worker = source("cloudflare/worker.mjs"), cloud = source("cloudflare/read.mjs");
+  assert.match(app, /\/api\/sales-history\?start=/);
+  assert.match(app, /Mostrar 80 ventas anteriores|onLoadMoreSales/);
+  assert.match(pages, /history\.sales_summary/);
+  assert.match(worker, /path==='\/api\/sales-history'/);
+  assert.match(cloud, /export async function salesHistory/);
+  assert.match(cloud, /Math\.min\(80,Number\(limit\)/);
+});
+
+test("inventario y POS distinguen existencia reserva y disponible", () => {
+  const inventory = source("src/pages/AdminPages.jsx");
+  const pos = source("src/pages/PointOfSale.jsx");
+  const app = source("src/App.jsx");
+  const migration = source("cloudflare/migrations/0035_inventory_reservations.sql");
+  assert.match(inventory, /"Existencia",\s*"Reserva",\s*"Disponible"/);
+  assert.match(inventory, /reservation-stock/);
+  assert.match(pos, /product\.reserved/);
+  assert.match(app, /quoteEditing/);
+  assert.match(migration, /CREATE VIEW inventory_reservations/);
+  assert.match(migration, /inventory_reservation_releases/);
 });

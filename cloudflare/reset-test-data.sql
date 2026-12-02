@@ -10,6 +10,11 @@ DELETE FROM dispatch_lines;
 DELETE FROM dispatches;
 DELETE FROM label_settings;
 
+DELETE FROM transport_service_payments;
+DELETE FROM transport_historical_payments;
+DELETE FROM transport_services;
+DELETE FROM inventory_reservation_uses;
+
 DELETE FROM dairy_reservations;
 DELETE FROM dairy_returns;
 DELETE FROM dairy_payments;

@@ -21,6 +21,7 @@ function persistQueue(queue) {
 const cacheKey = (business, path) => `${business}:${path}`;
 const isServerOnlyPath = path => ["/api/hardware-deliveries", "/api/card-fees"].includes(path.split("?")[0]);
 const isStatePath = path => path.split("?")[0] === "/api/state";
+const isHistoryPath = path => path.startsWith("/api/history?") || path.startsWith("/api/sales-history?");
 const isTransientFailure = error => !error?.status || [408, 429, 502, 503, 504].includes(Number(error.status));
 const timeoutMessage = path => path.startsWith("/api/history?") || path.startsWith("/api/stock-moves?")
   ? "La consulta tardó más de 15 segundos. Reduce el rango de fechas o escribe un producto para precisar la búsqueda."
@@ -29,7 +30,7 @@ function compactForCache(path, value) {
   if (!value || typeof value !== "object") return value;
   const copy = structuredClone(value);
   if (path.startsWith("/api/stock-moves?")) copy.stock_moves = (copy.stock_moves || []).slice(0, 500);
-  if (path.startsWith("/api/history?")) {
+  if (isHistoryPath(path)) {
     const limits = { sales: 200, credit_sales: 200, sale_lines: 500, sale_payments: 500, stock_moves: 500, receivable_moves: 300, audit: 200, cash_moves: 200 };
     for (const [key, limit] of Object.entries(limits)) if (Array.isArray(copy[key])) copy[key] = copy[key].slice(0, limit);
   }
@@ -37,15 +38,16 @@ function compactForCache(path, value) {
 }
 function rememberResponse(business, path, result) {
   try {
-    const cache = read(CACHE, {}), prefixes = ["/api/history?", "/api/stock-moves?"];
-    for (const prefix of prefixes) if (path.startsWith(prefix)) for (const key of Object.keys(cache)) if (key.startsWith(`${business}:${prefix}`)) delete cache[key];
+    const cache = read(CACHE, {}), prefixes = ["/api/history?", "/api/sales-history?", "/api/stock-moves?"];
+    const isAdditionalSalesPage = path.startsWith("/api/sales-history?") && new URLSearchParams(path.split("?", 2)[1]).has("before");
+    for (const prefix of prefixes) if (path.startsWith(prefix) && !isAdditionalSalesPage) for (const key of Object.keys(cache)) if (key.startsWith(`${business}:${prefix}`)) delete cache[key];
     cache[cacheKey(business, path)] = compactForCache(path, result);
     if (isStatePath(path)) cache[cacheKey(business, "/api/state")] = compactForCache(path, result);
     write(CACHE, cache);
   } catch {
     try {
       const cache = read(CACHE, {});
-      for (const key of Object.keys(cache)) if (key.includes(":/api/history?") || key.includes(":/api/stock-moves?")) delete cache[key];
+      for (const key of Object.keys(cache)) if (key.includes(":/api/history?") || key.includes(":/api/sales-history?") || key.includes(":/api/stock-moves?")) delete cache[key];
       write(CACHE, cache);
     } catch { /* El caché es auxiliar; nunca debe convertir una consulta exitosa en error. */ }
   }
@@ -110,8 +112,8 @@ async function offlineLogin(data) {
 function latestCached(cache, business, path) {
   const exact = cache[cacheKey(business, path)];
   if (exact !== undefined) return exact;
-  if (!path.startsWith("/api/history?")) return undefined;
-  const prefix = `${business}:/api/history?`;
+  if (!isHistoryPath(path)) return undefined;
+  const prefix = `${business}:${path.startsWith("/api/sales-history?") ? "/api/sales-history?" : "/api/history?"}`;
   const latest = Object.keys(cache).filter((key) => key.startsWith(prefix)).sort().at(-1);
   if (!latest) return undefined;
   const fallback = structuredClone(cache[latest]);
@@ -296,8 +298,11 @@ function validateOfflineStock(business, data) {
     const product = state.products.find((item) => item.id === Number(line.product_id));
     if (!product) throw Error("El producto no está disponible en la copia sin conexión");
     const amount = Number(line.qty) * (product.unit === "m" ? 1000 : 1);
-    if (amount > Number(product.available))
+    const available=Number(product.available||0),physical=Number(product.stock??available);
+    if (amount > (business===2?physical:available))
       throw Error(`Existencias insuficientes sin conexión: ${product.name}`);
+    if (business===2&&amount>available&&!String(data.data.reservation_override_reason||"").trim())
+      throw Error("Escribe el motivo obligatorio para utilizar inventario reservado");
   }
 }
 
@@ -455,7 +460,7 @@ export async function api(business, path, data) {
       rememberResponse(business, path, result);
       if (isStatePath(path)) localStorage.setItem(LOCAL_SESSION, "1");
     }
-    return path.startsWith("/api/history?") ? projectedHistory(result, business, path) : result;
+    return isHistoryPath(path) ? projectedHistory(result, business, path) : result;
   } catch (error) {
     if (path === "/api/login" && data && !error.status) return offlineLogin(data);
     if (path === "/api/logout" && data && !error.status) {
@@ -472,7 +477,7 @@ export async function api(business, path, data) {
           throw denied;
         }
         if (isStatePath(path)) return { ...projectOfflineState(cached, business), degraded: true };
-        if (path.startsWith("/api/history?")) return projectedHistory(cached, business, path);
+        if (isHistoryPath(path)) return projectedHistory(cached, business, path);
         return cached;
       }
     }

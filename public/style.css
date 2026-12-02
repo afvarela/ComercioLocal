@@ -172,3 +172,5 @@ dialog{border-top:5px solid var(--action)}.dialog-header{margin-bottom:19px}.clo
 
 /* Filas compactas de Ventas y recibos. */
 .sale-actions-select{width:132px;min-height:32px;padding:5px 26px 5px 8px;font-size:12px;font-weight:700;background:#fff}.return-note-links{display:flex;flex-direction:column;align-items:flex-start;gap:2px}.return-note-link{border:0;background:transparent;padding:1px 0;font-size:11px;color:var(--action,var(--green));text-decoration:underline;text-underline-offset:2px;white-space:nowrap}.return-note-link:hover{background:transparent;color:var(--green)}
+.pagination-actions{display:flex;justify-content:center;padding:4px 0 18px}.pagination-actions button{min-width:240px}
+.reservation-stock{display:inline-flex;align-items:center;justify-content:center;min-width:48px;padding:3px 7px;border:1px solid #c9d2cc;border-radius:5px;background:#eef2ef;color:#54635a;font-weight:700;white-space:nowrap}.reservation-stock.active{border-color:#c62828;background:#c62828;color:#fff}.compact-actions{display:flex;flex-wrap:wrap;gap:6px;min-width:220px}.compact-actions button{padding:7px 9px;font-size:12px;min-height:34px}

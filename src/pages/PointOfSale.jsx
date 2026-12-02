@@ -194,7 +194,7 @@ export default function PointOfSale({
                     <td><b>{product.sku}</b></td>
                     <td>{product.name}</td>
                     <td className="description-cell">{product.description || product.category || "—"}</td>
-                    <td>{product.third_party ? <Badge tone="blue">Servicio de tercero</Badge> : product.track_inventory === 0 ? "No controla" : stockLabel(product.available, product.unit)}</td>
+                    <td>{product.third_party ? <Badge tone="blue">Servicio de tercero</Badge> : product.track_inventory === 0 ? "No controla" : <>{stockLabel(product.available, product.unit)}{Number(product.reserved||0)>0&&<small><span className="reservation-stock active">{stockLabel(product.reserved,product.unit)} reservadas</span></small>}</>}</td>
                     <td className="number"><b>{product.price ? cop(product.price) : "Sin precio"}</b><small>/{base(product.unit, product.price_basis)}</small></td>
                     <td><button type="button" className="table-add" aria-label={`Agregar ${product.name}`}>{product.price ? "Agregar" : "Definir precio"}</button></td>
                   </tr>)}
@@ -211,7 +211,7 @@ export default function PointOfSale({
             </div>
             <div className="cart-lines">
               {cart.length ? cart.map((line, index) => <div ref={(node) => { cartRefs.current[index] = node; }} className={`cart-line ${index === cartHighlight ? "selected" : ""}`} key={`${line.id}-${index}`} onClick={() => setCartHighlight(index)}>
-                <div className="cart-line-head"><span>{line.name} {Boolean(line.third_party)&&<Badge tone="blue">Servicio de tercero</Badge>}</span><span>{cop(lineTotal(line))}</span></div>
+                <div className="cart-line-head"><span>{line.name} {Boolean(line.third_party)&&<Badge tone="blue">Transporte tercero</Badge>}{line.third_party_name&&<small>Conductor: {line.third_party_name}</small>}</span><span>{cop(lineTotal(line))}</span></div>
                 <small>{line.sku || (line.unregistered ? "NO REGISTRADO" : "—")}</small>
                 <div className="cart-line-foot"><button type="button" disabled={line.unregistered&&!editableOther(line)} onClick={() => editCartLine(line,index)}>{stockLabel(line.qty, line.unit)} {line.unregistered&&!editableOther(line) ? "" : "✎"}</button><span>{cop(line.price)}/{base(line.unit, line.price_basis)}</span><button type="button" aria-label={`Quitar ${line.name}`} onClick={() => onRemove(index)}>×</button></div>
               </div>) : <div className="empty"><div className="empty-icon">▤</div><strong>Lista para la venta</strong>Agrega productos desde los resultados.</div>}
@@ -335,7 +335,7 @@ export default function PointOfSale({
                   {results.slice(0, 90).map((product, index) => <tr key={product.id} className={index === highlight ? "highlight" : ""} onClick={() => chooseProduct(product)}>
                     <td>{product.image ? <img className="market-row-photo" src={product.image} alt="" loading="lazy" /> : <span className="market-row-icon">{product.name.slice(0, 1).toUpperCase()}</span>}</td>
                     <td><b>{product.name}</b><small>{product.description || "Sin descripción"}</small></td>
-                    <td>{product.sku}</td><td>{product.third_party ? <Badge tone="blue">Servicio de tercero</Badge> : product.category || "Sin categoría"}</td><td className={product.track_inventory !== 0 && product.available <= product.min_stock ? "warn-text" : ""}>{product.track_inventory === 0 ? "No controla" : stockLabel(product.available, product.unit)}</td><td className="number"><b>{product.price ? cop(product.price) : "Precio al vender"}</b><small>/{base(product.unit, product.price_basis)}</small></td><td><button type="button" className="table-add">{product.fixed_price === 0 ? "Precio y cantidad" : product.price ? "Agregar" : "Precio"}</button></td>
+                    <td>{product.sku}</td><td>{product.third_party ? <Badge tone="blue">Servicio de tercero</Badge> : product.category || "Sin categoría"}</td><td className={product.track_inventory !== 0 && product.available <= product.min_stock ? "warn-text" : ""}>{product.track_inventory === 0 ? "No controla" : <>{stockLabel(product.available, product.unit)}{Number(product.reserved||0)>0&&<small><span className="reservation-stock active">{stockLabel(product.reserved,product.unit)} reservadas</span></small>}</>}</td><td className="number"><b>{product.price ? cop(product.price) : "Precio al vender"}</b><small>/{base(product.unit, product.price_basis)}</small></td><td><button type="button" className="table-add">{product.fixed_price === 0 ? "Precio y cantidad" : product.price ? "Agregar" : "Precio"}</button></td>
                   </tr>)}
                   {!results.length && !dairyResults.length && <tr><td colSpan="7" className="hardware-empty">No encontramos productos con esa búsqueda.</td></tr>}
                 </tbody>
@@ -369,7 +369,7 @@ export default function PointOfSale({
                   <span
                     className={`stock ${p.track_inventory !== 0 && p.available <= p.min_stock ? "warn-text" : ""}`}
                   >
-                    {p.track_inventory === 0 ? "No controla inventario" : `${stockLabel(p.available, p.unit)} disponibles`}
+                    {p.track_inventory === 0 ? "No controla inventario" : <>{stockLabel(p.available, p.unit)} disponibles{Number(p.reserved||0)>0&&<> · <span className="reservation-stock active">{stockLabel(p.reserved,p.unit)} reservadas</span></>}</>}
                   </span>
                   <span className="plus">+</span>
                 </button>
@@ -418,7 +418,7 @@ export default function PointOfSale({
               cart.map((l, i) => (
                 <div ref={(node) => { cartRefs.current[i] = node; }} className={`cart-line ${i === cartHighlight ? "selected" : ""}`} key={l.id} onClick={() => setCartHighlight(i)}>
                   <div className="cart-line-head">
-                    <span>{l.name} {Boolean(l.third_party)&&<Badge tone="blue">Servicio de tercero</Badge>}</span>
+                    <span>{l.name} {Boolean(l.third_party)&&<Badge tone="blue">Transporte tercero</Badge>}{l.third_party_name&&<small>Conductor: {l.third_party_name}</small>}</span>
                     <span>{cop(lineTotal(l))}</span>
                   </div>
                   <div className="cart-line-foot">

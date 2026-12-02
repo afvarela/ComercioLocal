@@ -42,6 +42,14 @@ test("el navegador guarda el catálogo en IndexedDB y pagina de 30 en 30", () =>
   assert.match(catalog, /page\.epoch/);
 });
 
+test("Inventario fuerza una fotografía completa para refrescar reservas", () => {
+  const catalog = read("src/lib/catalog.js"),app=read("src/App.jsx");
+  assert.match(catalog, /if\(full\)/);
+  assert.match(catalog, /api\/catalog\?after=\$\{fresh\.after\}&limit=100/);
+  assert.match(catalog, /products:merge\(fresh\.products,page\.products\)/);
+  assert.match(app, /syncProductCatalog\(b, \{ full: details \}\)/);
+});
+
 test("un reinicio completo invalida el catálogo guardado en cada navegador", () => {
   const migration = read("cloudflare/migrations/0015_catalog_epoch.sql");
   const reset = read("cloudflare/reset-test-data.sql");

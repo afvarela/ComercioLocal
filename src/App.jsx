@@ -38,6 +38,7 @@ import OperationForm from "./components/OperationForm.jsx";
 import Receipt from "./components/Receipt.jsx";
 import LetterInvoice from "./components/LetterInvoice.jsx";
 import { Dispatches, Labels } from "./pages/Logistics.jsx";
+import TransportServices from "./pages/TransportServices.jsx";
 const navigation = [
   ["pos", "▦", "Punto de venta"],
   ["vegetables", "❧", "Verduras"],
@@ -48,6 +49,7 @@ const navigation = [
   ["customers", "♧", "Clientes y fiados"],
   ["deposits", "◇", "Depósitos de clientes"],
   ["cash", "▣", "Caja y arqueo"],
+  ["transport", "T", "Servicios de transporte"],
   ["dairy", "L", "Control de lácteos"],
   ["accounting", "$", "Contabilidad y Finanzas"],
   ["quotes", "▧", "Cotizaciones"],
@@ -230,16 +232,17 @@ export default function App() {
     return text;
   }
   async function refresh(b = business, a = start, z = end, options = {}) {
-    const loadHistory = options.history ?? !["pos", "vegetables", "dispatches", "labels", "accounting", "dairy"].includes(view);
-    const details = options.details ?? view === "inventory";
-    const customers = options.customers ?? (!state || b !== business || ["customers", "guarantors"].includes(view));
+    const targetView = options.view ?? view;
+    const loadHistory = options.history ?? !["pos", "vegetables", "dispatches", "labels", "accounting", "dairy"].includes(targetView);
+    const details = options.details ?? targetView === "inventory";
+    const customers = options.customers ?? (!state || b !== business || ["customers", "guarantors"].includes(targetView));
     const [base, catalog] = await Promise.all([
       api(b, `/api/state?catalog=0&details=${details ? 1 : 0}&customers=${customers ? 1 : 0}`),
       syncProductCatalog(b, { full: details }),
     ]);
     const merged = projectOfflineState({ ...base, products: catalog.products, customers: customers ? base.customers : (b === business ? state?.customers || [] : []), degraded: base.degraded || catalog.offline }, b);
     setState(merged);
-    if (loadHistory) setHistory(await api(b, `/api/history?start=${a}&end=${z}`));
+    if (loadHistory) setHistory(await api(b, targetView === "sales" ? `/api/sales-history?start=${a}&end=${z}&limit=80` : `/api/history?start=${a}&end=${z}`));
     return merged;
   }
   async function navigate(id) {
@@ -248,7 +251,8 @@ export default function App() {
     if (id === "pos" || id === "vegetables") setFocusKey((value) => value + 1);
     setSwitching(true);
     try {
-      await refresh(business, start, end, { history: !["pos", "vegetables"].includes(id), details: id === "inventory", customers: ["customers", "guarantors"].includes(id) });
+      if (id === "sales" && state) setHistory(await api(business, `/api/sales-history?start=${start}&end=${end}&limit=80`));
+      else await refresh(business, start, end, { view: id, history: !["pos", "vegetables"].includes(id), details: id === "inventory", customers: ["customers", "guarantors"].includes(id) });
       if (id === "pos") toast("Punto de venta actualizado con las existencias más recientes");
     } catch (error) {
       toast(error.message);
@@ -407,6 +411,7 @@ export default function App() {
     const p=source?{...source,id:`dairy-${source.id}`,dairy:true,dairy_product_id:source.id,sku:source.code,description:"Recaudo por cuenta de terceros",price_basis:1000,available:Infinity}:options.product || state.products.find((x) => x.id === id);
     if (!p) return;
     const hardware = business === 2 && !p.dairy;
+    const quoteEditing = hardware && Boolean(quoteDraft);
     const editablePrice = p.fixed_price === 0 || (p.fixed_price == null && Number(p.price || 0) <= 0) || (hardware && Boolean(p.manualPrice));
     if (p.price <= 0 && !editablePrice) {
       toast(p.dairy?"Un usuario autorizado debe configurar el precio en Control de lácteos":"Asigna un precio a este producto en Inventario antes de venderlo");
@@ -414,8 +419,8 @@ export default function App() {
     }
     if (index == null && p.track_inventory !== 0 && !productNeedsWeight(p) && p.price > 0) {
       const amount = automaticProductQuantity(p);
-      if (!hardware) {
-        const validation = validateInventoryQuantity(p, cart, amount);
+      if (!quoteEditing) {
+        const validation = validateInventoryQuantity(hardware ? {...p,available:p.stock} : p, cart, amount);
         if (!validation.ok) {
           rejectInventory(p, validation);
           after?.();
@@ -437,8 +442,8 @@ export default function App() {
       toast("El producto ya no está disponible en la venta. Vuelve a seleccionarlo.", "error", 4000);
       return;
     }
-    if (p.track_inventory !== 0 && !hardware && !p.dairy && Number(p.available ?? 0) <= 0) {
-      rejectInventory(p, { available: Number(p.available ?? 0) });
+    if (p.track_inventory !== 0 && !quoteEditing && !p.dairy && Number((hardware ? p.stock : p.available) ?? 0) <= 0) {
+      rejectInventory(p, { available: Number((hardware ? p.stock : p.available) ?? 0) });
       after?.();
       return;
     }
@@ -467,17 +472,17 @@ export default function App() {
         throw Error("Cantidad inválida");
       const linePrice = modal.allowPrice ? Math.round(Number(d.price) * 100) : Number(p.price || 0);
       if (modal.allowPrice && (!Number.isFinite(linePrice) || linePrice <= 0)) throw Error("Indica el precio para la cotización o factura");
-      if (p.track_inventory !== 0 && business !== 2) {
-        const validation = validateInventoryQuantity(p, cart, q, modal.index);
+      if (p.track_inventory !== 0 && !(business === 2 && quoteDraft)) {
+        const validation = validateInventoryQuantity(business===2 ? {...p,available:p.stock} : p, cart, q, modal.index);
         if (!validation.ok) throw Error(rejectInventory(p, validation));
       }
       setCart((current) => {
         const next = current.map((x) => ({ ...x }));
-        if (modal.index != null) Object.assign(next[modal.index], { qty: q, price: linePrice, manualPrice: modal.allowPrice });
+        if (modal.index != null) Object.assign(next[modal.index], { qty: q, price: linePrice, manualPrice: modal.allowPrice, third_party_name: p.third_party ? String(d.third_party_name||"").trim() : "" });
         else {
           const l = next.find((l) => l.id === p.id);
           if (l) Object.assign(l, { qty: l.qty + q, price: linePrice, manualPrice: modal.allowPrice });
-          else next.push({ ...p, qty: q, price: linePrice, manualPrice: modal.allowPrice });
+          else next.push({ ...p, qty: q, price: linePrice, manualPrice: modal.allowPrice, third_party_name: p.third_party ? String(d.third_party_name||"").trim() : "" });
         }
         return next;
       });
@@ -681,6 +686,7 @@ export default function App() {
         price_basis: item.price_basis,
         total: lineTotal(item),
         third_party: Boolean(item.third_party),
+        third_party_name: item.third_party_name || "",
       })),
     };
     // Solo la escritura de la venta bloquea el diálogo. Impresión y refresco continúan en segundo plano.
@@ -738,6 +744,8 @@ export default function App() {
         setStart(a);
         setEnd(z);
         return { ok: true, ...result };
+      } else if (view === "sales") {
+        setHistory(await api(business, `/api/sales-history?start=${a}&end=${z}&limit=80`));
       } else {
         setHistory(await api(business, `/api/history?start=${a}&end=${z}`));
       }
@@ -747,6 +755,19 @@ export default function App() {
     } catch (e) {
       toast(e.message);
       return { ok: false, error: e.message };
+    }
+  }
+  async function loadMoreSales() {
+    const before = Number(history?.next_before || 0);
+    if (!before) return;
+    try {
+      const page = await api(business, `/api/sales-history?start=${start}&end=${end}&limit=80&before=${before}`);
+      setHistory((current) => {
+        const existing = current?.sales || [], ids = new Set(existing.map((sale) => String(sale.id)));
+        return { ...(current || {}), ...page, sales: [...existing, ...(page.sales || []).filter((sale) => !ids.has(String(sale.id)))] };
+      });
+    } catch (error) {
+      toast(error.message, "error");
     }
   }
   async function action(a, id) {
@@ -931,7 +952,7 @@ export default function App() {
             const p = state.products.find((p) => p.id === l.product_id);
             if (!p)
               throw Error("La cotización contiene un producto no disponible");
-            return { ...p, qty: l.qty, price: l.price, manualPrice: p.fixed_price === 0 };
+            return { ...p, qty: l.qty, price: l.price, manualPrice: p.fixed_price === 0, third_party_name: l.third_party_name || "" };
           });
           setCart(lines);
           setQuoteId(id);
@@ -1072,6 +1093,7 @@ export default function App() {
     start,
     end,
     onDates: dates,
+    onLoadMoreSales: loadMoreSales,
     inventoryLocked: state.degraded || !online,
     deliveryRevision,
   };
@@ -1090,6 +1112,7 @@ export default function App() {
     dairy: Dairy,
     dispatches: Dispatches,
     labels: Labels,
+    transport: TransportServices,
   };
   const Page = pages[view];
   return (
@@ -1106,6 +1129,7 @@ export default function App() {
               .filter(
                 (x) =>
                   (x[0] !== "quotes" || business === 2) &&
+                  (x[0] !== "transport" || business === 2) &&
                   (x[0] !== "vegetables" || business === 1) &&
                   (x[0] !== "dairy" || (business === 1 && state.dairy_access?.can_view)) &&
                   (x[0] !== "accounting" || state.finance_access?.can_view) &&

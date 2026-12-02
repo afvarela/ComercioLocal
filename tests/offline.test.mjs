@@ -146,6 +146,22 @@ test("no permite vender offline mas unidades que las guardadas", async () => {
   );
 });
 
+test("ferretería permite vender reserva offline solo con motivo y sin superar la existencia física", async () => {
+  storage.clear();
+  localStorage.setItem("pos-offline-session-v1", "1");
+  localStorage.setItem("pos-api-cache-v2", JSON.stringify({
+    "2:/api/state": { products: [{ id: 30, name: "Tubo reservado", unit: "und", available: 2, reserved: 3, stock: 5 }] },
+  }));
+  const base={action:"sale",data:{request_id:"hardware-reserve-offline-1",lines:[{product_id:30,qty:4}]}};
+  await assert.rejects(api(2,"/api/command",base),/motivo obligatorio/);
+  const saved=await api(2,"/api/command",{...base,data:{...base.data,request_id:"hardware-reserve-offline-2",reservation_override_reason:"Entrega urgente autorizada"}});
+  assert.equal(saved.offline,true);
+  const projected=await api(2,"/api/state");
+  assert.equal(projected.products[0].stock,1);
+  assert.equal(projected.products[0].available,0);
+  await assert.rejects(api(2,"/api/command",{action:"sale",data:{request_id:"hardware-reserve-offline-3",reservation_override_reason:"Segunda urgencia",lines:[{product_id:30,qty:2}]}}),/Existencias insuficientes sin conexión/);
+});
+
 test("permite abrir caja offline y conserva la apertura al recargar", async () => {
   storage.clear();
   localStorage.setItem("pos-offline-session-v1", "1");

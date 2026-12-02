@@ -232,10 +232,30 @@ def statements(sql: str):
 def apply_required_migrations(token: str, account: str, database: str):
     url = f"{API}/accounts/{account}/d1/database/{database}/query"
     migration_dir = ROOT / "cloudflare" / "migrations"
-    for name in ("0010_logistics.sql", "0011_d1_read_optimization.sql", "0012_product_search_fts.sql", "0013_clean_product_search.sql"):
+    response = api_request(
+        url,
+        token,
+        "POST",
+        json.dumps({"sql": "SELECT name FROM d1_migrations"}).encode(),
+    )
+    applied = {
+        row["name"]
+        for result in response.get("result", [])
+        for row in result.get("results", [])
+        if row.get("name")
+    }
+    for name in ("0010_logistics.sql", "0011_d1_read_optimization.sql", "0012_product_search_fts.sql", "0013_clean_product_search.sql", "0034_sales_receipts_fast.sql", "0035_inventory_reservations.sql", "0036_hardware_reservation_transport.sql", "0037_transport_history.sql"):
+        if name in applied:
+            continue
         sql = (migration_dir / name).read_text(encoding="utf-8")
         for statement in statements(sql):
             api_request(url, token, "POST", json.dumps({"sql": statement}).encode())
+        api_request(
+            url,
+            token,
+            "POST",
+            json.dumps({"sql": "INSERT OR IGNORE INTO d1_migrations(name, applied_at) VALUES(?, datetime('now'))", "params": [name]}).encode(),
+        )
 
 def multipart(metadata: dict, modules: list[pathlib.Path]):
     boundary = "----ComercioLocal" + secrets.token_hex(16)
@@ -364,6 +384,7 @@ def verify_worker(token: str, config: dict):
         b"product_search MATCH ?",
         b"/api/hardware-deliveries",
         b"/api/card-fees",
+        b"/api/sales-history",
     ):
         if required not in content:
             raise RuntimeError(f"El Worker publicado no contiene la corrección esperada: {required.decode()}")
